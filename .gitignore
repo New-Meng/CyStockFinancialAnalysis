@@ -1,0 +1,33 @@
+# ===== 通用 =====
+.DS_Store
+Thumbs.db
+*.log
+*.tmp
+
+# 编辑器 / IDE
+.idea/
+.vscode/
+*.iml
+*.iws
+*.ipr
+
+# AI / 工具生成的本地记忆与缓存目录
+.workbuddy/
+.screenshots/
+
+# ===== Python (AKShareService) =====
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+uv.lock.bak
+
+# ===== Java / Maven (StocktKtService) =====
+target/
+build/
+*.class
+.mvn/wrapper/maven-wrapper.jar
