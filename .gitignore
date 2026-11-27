@@ -6,10 +6,13 @@ Thumbs.db
 
 # 编辑器 / IDE
 .idea/
-.vscode/
 *.iml
 *.iws
 *.ipr
+
+# VS Code：忽略本地个人设置，但保留共享的调试配置 launch.json
+**/.vscode/*
+!**/.vscode/launch.json
 
 # AI / 工具生成的本地记忆与缓存目录
 .workbuddy/
