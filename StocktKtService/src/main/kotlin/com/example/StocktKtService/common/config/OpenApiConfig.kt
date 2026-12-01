@@ -26,19 +26,36 @@ import org.springframework.context.annotation.Configuration
 )
 class OpenApiConfig {
 
-    /** 通用端：探活、字典等不需要业务身份的能力 */
-    @Bean
-    fun commonApi(): GroupedOpenApi = GroupedOpenApi.builder()
-        .group("01-通用")
-        .displayName("通用")
-        .pathsToMatch("/api/v1/sys/**")
-        .build()
+    /*
+     * 注意：每个 GroupedOpenApi 都必须显式 addOpenApiCustomiser。
+     * 分组文档走的是"分组自己的 customiser 列表"，容器里 @Component 的全局
+     * OpenApiCustomiser 只作用于默认的 /v3/api-docs，不会自动带进分组文档。
+     * 新增分组时别忘了这一行，否则该组文档的响应结构又会变回裸对象。
+     */
 
     /** 兜底分组，方便一眼看全量接口；接口多了可以删掉 */
     @Bean
-    fun allApi(): GroupedOpenApi = GroupedOpenApi.builder()
+    fun allApi(customizer: ApiResultOpenApiCustomizer): GroupedOpenApi = GroupedOpenApi.builder()
         .group("99-全部")
         .displayName("全部")
         .pathsToMatch("/**")
+        .addOpenApiCustomiser(customizer)
+        .build()
+
+    /** 通用端：探活、字典等不需要业务身份的能力 */
+    @Bean
+    fun commonApi(customizer: ApiResultOpenApiCustomizer): GroupedOpenApi = GroupedOpenApi.builder()
+        .group("01-通用")
+        .displayName("通用")
+        .pathsToMatch("/api/v1/sys/**")
+        .addOpenApiCustomiser(customizer)
+        .build()
+
+    @Bean
+    fun reptileApi(customizer: ApiResultOpenApiCustomizer): GroupedOpenApi = GroupedOpenApi.builder()
+        .group("1-爬虫服务调用api")
+        .displayName("爬虫服务调用")
+        .pathsToMatch("/api/v1/reptile/**")
+        .addOpenApiCustomiser(customizer)
         .build()
 }
