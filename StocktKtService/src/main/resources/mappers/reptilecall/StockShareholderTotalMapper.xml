@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockShareholderTotalMapper">
+
+    <!--
+      一次 INSERT 写入整批数据，依赖唯一索引 uk_code_end_date：
+        (code, end_date) 不存在 -> 新增
+        已存在                 -> 覆盖各指标列，id 与 created_at 保持不变
+      因此同一只股票重复同步不会堆重复行，接口可以随便重跑。
+
+      注意：可空列都显式写了 jdbcType。MyBatis 对 null 参数默认用 jdbcType=OTHER，
+      MySQL 驱动遇到 OTHER + DATE/DECIMAL 会抛 "Parameter ... not set"，加上就没事了。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_shareholder_total
+        (code, end_date, name, interval_change_rate, holder_num, prev_holder_num,
+         holder_num_change, holder_num_ratio, avg_market_cap, avg_hold_num,
+         total_market_cap, total_shares, share_change, change_reason, notice_date)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.code,jdbcType=VARCHAR},
+             #{it.endDate,jdbcType=DATE},
+             #{it.name,jdbcType=VARCHAR},
+             #{it.intervalChangeRate,jdbcType=DECIMAL},
+             #{it.holderNum,jdbcType=BIGINT},
+             #{it.prevHolderNum,jdbcType=BIGINT},
+             #{it.holderNumChange,jdbcType=BIGINT},
+             #{it.holderNumRatio,jdbcType=DECIMAL},
+             #{it.avgMarketCap,jdbcType=DECIMAL},
+             #{it.avgHoldNum,jdbcType=DECIMAL},
+             #{it.totalMarketCap,jdbcType=DECIMAL},
+             #{it.totalShares,jdbcType=DECIMAL},
+             #{it.shareChange,jdbcType=BIGINT},
+             #{it.changeReason,jdbcType=VARCHAR},
+             #{it.noticeDate,jdbcType=DATE})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        name = VALUES(name),
+        interval_change_rate = VALUES(interval_change_rate),
+        holder_num = VALUES(holder_num),
+        prev_holder_num = VALUES(prev_holder_num),
+        holder_num_change = VALUES(holder_num_change),
+        holder_num_ratio = VALUES(holder_num_ratio),
+        avg_market_cap = VALUES(avg_market_cap),
+        avg_hold_num = VALUES(avg_hold_num),
+        total_market_cap = VALUES(total_market_cap),
+        total_shares = VALUES(total_shares),
+        share_change = VALUES(share_change),
+        change_reason = VALUES(change_reason),
+        notice_date = VALUES(notice_date)
+    </insert>
+
+</mapper>

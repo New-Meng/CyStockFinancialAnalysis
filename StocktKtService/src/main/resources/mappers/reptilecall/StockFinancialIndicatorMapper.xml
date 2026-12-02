@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockFinancialIndicatorMapper">
+
+    <!--
+      幂等键 uk_code_report_metric = (code, report_date, metric_name)，
+      正好对应三方长表的「一个报告期 × 一个指标」粒度。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_financial_indicator
+        (code, report_date, report_name, report_period, quarter_name,
+         metric_name, metric_value, single_value, yoy, mom, single_yoy)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.code,jdbcType=VARCHAR},
+             #{it.reportDate,jdbcType=DATE},
+             #{it.reportName,jdbcType=VARCHAR},
+             #{it.reportPeriod,jdbcType=VARCHAR},
+             #{it.quarterName,jdbcType=VARCHAR},
+             #{it.metricName,jdbcType=VARCHAR},
+             #{it.metricValue,jdbcType=DECIMAL},
+             #{it.singleValue,jdbcType=DECIMAL},
+             #{it.yoy,jdbcType=DECIMAL},
+             #{it.mom,jdbcType=DECIMAL},
+             #{it.singleYoy,jdbcType=DECIMAL})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        report_name = VALUES(report_name),
+        report_period = VALUES(report_period),
+        quarter_name = VALUES(quarter_name),
+        metric_value = VALUES(metric_value),
+        single_value = VALUES(single_value),
+        yoy = VALUES(yoy),
+        mom = VALUES(mom),
+        single_yoy = VALUES(single_yoy)
+    </insert>
+
+</mapper>

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockPriceDailyMapper">
+
+    <!--
+      幂等键 uk_code_date_adjust = (code, trade_date, adjust)。
+      adjust 必须进键：同一交易日在不复权/前复权/后复权下是三套不同价格，
+      只用 (code, trade_date) 做键会让三种口径互相覆盖。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_price_daily
+        (code, trade_date, adjust, open_price, close_price, high_price, low_price,
+         volume, turnover, amount)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.code,jdbcType=VARCHAR},
+             #{it.tradeDate,jdbcType=DATE},
+             #{it.adjust,jdbcType=VARCHAR},
+             #{it.openPrice,jdbcType=DECIMAL},
+             #{it.closePrice,jdbcType=DECIMAL},
+             #{it.highPrice,jdbcType=DECIMAL},
+             #{it.lowPrice,jdbcType=DECIMAL},
+             #{it.volume,jdbcType=DECIMAL},
+             #{it.turnover,jdbcType=DECIMAL},
+             #{it.amount,jdbcType=DECIMAL})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        open_price = VALUES(open_price),
+        close_price = VALUES(close_price),
+        high_price = VALUES(high_price),
+        low_price = VALUES(low_price),
+        volume = VALUES(volume),
+        turnover = VALUES(turnover),
+        amount = VALUES(amount)
+    </insert>
+
+</mapper>

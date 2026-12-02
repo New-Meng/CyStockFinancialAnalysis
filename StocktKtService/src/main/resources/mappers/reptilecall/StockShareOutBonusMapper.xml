@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockShareOutBonusMapper">
+
+    <!--
+      幂等键 uk_code_report_period = (code, report_period)。
+      report_period 是 VARCHAR：三方的这一列混格式（"2025年报" / "2023-11-21"），
+      用日期列做键会在临时分红（按公告日标记）上直接插不进去。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_share_out_bonus
+        (code, report_period, board_date, shareholder_meeting_notice_date,
+         implementation_notice_date, bonus_plan, a_share_record_date,
+         a_share_ex_dividend_date, total_bonus, plan_progress,
+         dividend_payout_ratio, pre_tax_dividend_yield)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.code,jdbcType=VARCHAR},
+             #{it.reportPeriod,jdbcType=VARCHAR},
+             #{it.boardDate,jdbcType=DATE},
+             #{it.shareholderMeetingNoticeDate,jdbcType=DATE},
+             #{it.implementationNoticeDate,jdbcType=DATE},
+             #{it.bonusPlan,jdbcType=VARCHAR},
+             #{it.aShareRecordDate,jdbcType=DATE},
+             #{it.aShareExDividendDate,jdbcType=DATE},
+             #{it.totalBonus,jdbcType=VARCHAR},
+             #{it.planProgress,jdbcType=VARCHAR},
+             #{it.dividendPayoutRatio,jdbcType=VARCHAR},
+             #{it.preTaxDividendYield,jdbcType=VARCHAR})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        board_date = VALUES(board_date),
+        shareholder_meeting_notice_date = VALUES(shareholder_meeting_notice_date),
+        implementation_notice_date = VALUES(implementation_notice_date),
+        bonus_plan = VALUES(bonus_plan),
+        a_share_record_date = VALUES(a_share_record_date),
+        a_share_ex_dividend_date = VALUES(a_share_ex_dividend_date),
+        total_bonus = VALUES(total_bonus),
+        plan_progress = VALUES(plan_progress),
+        dividend_payout_ratio = VALUES(dividend_payout_ratio),
+        pre_tax_dividend_yield = VALUES(pre_tax_dividend_yield)
+    </insert>
+
+</mapper>

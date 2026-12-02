@@ -5,7 +5,7 @@ import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecall.ReptileCallMockData
 import com.example.StocktKtService.model.reptilecall.StockCodeMapNameResult
-import com.example.StocktKtService.model.reptilecall.SyncStockListResult
+import com.example.StocktKtService.model.reptilecall.SyncResult
 import com.example.StocktKtService.mybatis.entity.reptilecall.StockCodeNameEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecall.StockCodeNameMapper
 import org.springframework.stereotype.Service
@@ -57,7 +57,7 @@ class ReptileCallService(
      * Hikari 池只有 10 个连接，几个并发就能把整站拖垮。
      * 而每批 upsert 是单条 multi-values INSERT，本身原子，且幂等可重跑，不需要跨批事务。
      */
-    fun syncStockList(): SyncStockListResult {
+    fun syncStockList(): SyncResult {
         if (!syncing.compareAndSet(false, true)) {
             throw BizException.conflict("股票列表同步正在执行中，请稍后再试")
         }
@@ -85,7 +85,13 @@ class ReptileCallService(
             // 2) 空数据保护：上游抽风返回空时直接返回，绝不往下走
             if (result.isEmpty()) {
                 log.warn("akshare 返回空股票列表，跳过落库")
-                return SyncStockListResult(raw.size, 0, 0, System.currentTimeMillis() - start)
+                return SyncResult(
+                    total = raw.size,
+                    saved = 0,
+                    skipped = raw.size,
+                    batches = 0,
+                    costMs = System.currentTimeMillis() - start
+                )
             }
 
             // 3) 分批落库：500 条一批，单批 SQL 约 30KB，远低于 max_allowed_packet
@@ -113,7 +119,13 @@ class ReptileCallService(
                 "股票列表落库完成 total={} saved={} batches={} affected={} cost={}ms",
                 raw.size, result.size, batches.size, affected, cost
             )
-            return SyncStockListResult(raw.size, result.size, batches.size, cost)
+            return SyncResult(
+                total = raw.size,
+                saved = result.size,
+                skipped = raw.size - result.size,
+                batches = batches.size,
+                costMs = cost
+            )
         } finally {
             syncing.set(false)
         }

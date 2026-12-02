@@ -57,7 +57,8 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
 ## StocktKtService：业务服务
 
-当前只做一件事：**把 AKShareService 的股票名单同步到本地库**，并按 code 幂等写入。
+当前做两件事：**把 AKShareService 的股票名单同步到本地库**，以及**按股票代码把股东户数、
+日线行情、关键指标、历史分红拉回来落库**，全部按业务主键幂等写入。
 上游每次返回的是全量快照，所以「增量」靠 `INSERT ... ON DUPLICATE KEY UPDATE` 实现——
 code 不存在则新增，已存在则只更新名称/类型/交易所，本次没返回的旧代码保持不动。
 同一份数据重复同步不会产生重复行。
@@ -68,6 +69,10 @@ code 不存在则新增，已存在则只更新名称/类型/交易所，本次�
 | --- | --- | --- |
 | GET | `/api/v1/sys/kt/health` | 健康检查 |
 | POST | `/api/v1/reptile/sync-stock-list` | 全量同步股票代码名称映射，返回条数 / 批次数 / 耗时 |
+| POST | `/api/v1/reptile/sync-shareholder-total?symbol=600519` | 同步股东户数 → `stock_shareholder_total` |
+| POST | `/api/v1/reptile/sync-stock-price?symbol=600519&startDate=2025-01-01&endDate=2025-12-31&adjust=` | 同步区间日线行情 → `stock_price_daily` |
+| POST | `/api/v1/reptile/sync-stock-indicator?symbol=600519` | 同步关键指标长表 → `stock_financial_indicator` |
+| POST | `/api/v1/reptile/sync-share-out-bonus?symbol=600519` | 同步历史分红 → `stock_share_out_bonus` |
 | GET | `/api/v1/reptile/single-stock` | 单只股票主营信息（**仍是 mock**，固定返回 `true`） |
 
 统一响应结构由 `GlobalResponseAdvice` 自动包装成 `ApiResult`，Controller 只返回业务对象：
@@ -114,3 +119,12 @@ mvn spring-boot:run
 数据库连接在 `src/main/resources/application.properties` 中配置（默认 `localhost:3308/stock`），
 建表脚本见 [StocktKtService/建表sql/stock.sql](./StocktKtService/建表sql/stock.sql)。
 `stock_code_name` 表上的 `uk_code` 唯一索引是幂等落库的前提，不能省。
+
+四张数据表同理，各自的唯一索引就是幂等键：
+
+| 表 | 幂等键 | 说明 |
+| --- | --- | --- |
+| `stock_shareholder_total` | `(code, end_date)` | 股东户数，一个统计截止日一条 |
+| `stock_price_daily` | `(code, trade_date, adjust)` | 日线行情；`adjust` 必须进键，否则前复权/不复权互相覆盖 |
+| `stock_financial_indicator` | `(code, report_date, metric_name)` | 关键指标长表（报告期 × 指标），透视宽表在查询侧做 |
+| `stock_share_out_bonus` | `(code, report_period)` | 历史分红；`report_period` 是文本，三方混格式 |

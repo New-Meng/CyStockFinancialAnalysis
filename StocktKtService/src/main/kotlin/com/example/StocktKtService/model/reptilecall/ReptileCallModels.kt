@@ -32,19 +32,24 @@ data class StockCodeMapNameResult(
 )
 
 /**
- * 同步任务结果。
+ * 同步任务结果，五个同步接口共用一套统计口径。
  *
  * 刻意不返回 upsert 的 affected 行数：MySQL 对 ON DUPLICATE KEY UPDATE 的计数规则是
  * 新增算 1、更新算 2、值未变算 0，这个数字无法反推出「新增多少、更新多少」，
- * 直接暴露给调用方只会被误读。需要精确统计时要额外查一次已有 code 集合。
+ * 直接暴露给调用方只会被误读。需要精确统计时要额外查一次已有键集合。
+ *
+ * total = saved + skipped 恒成立，调用方据此就能看出有没有丢数据。
  */
-@Schema(description = "股票列表同步结果")
-data class SyncStockListResult(
+@Schema(description = "同步结果")
+data class SyncResult(
     @get:Schema(description = "上游返回的原始条数", example = "5658")
     val total: Int,
 
     @get:Schema(description = "过滤去重后实际写入的条数", example = "5654")
     val saved: Int,
+
+    @get:Schema(description = "因缺主键被跳过的条数（缺日期/缺指标名等）", example = "4")
+    val skipped: Int,
 
     @get:Schema(description = "分批写入的批次数", example = "12")
     val batches: Int,
