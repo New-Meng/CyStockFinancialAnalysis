@@ -3,8 +3,8 @@ package com.example.StocktKtService.client
 import com.example.StocktKtService.common.config.AkShareProperties
 import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.common.extension.logger
-import com.example.StocktKtService.model.reptilecallModel.AkshareStockItem
-import com.example.StocktKtService.model.reptilecallModel.AkshareStockListResponse
+import com.example.StocktKtService.model.reptilecall.AkshareStockItem
+import com.example.StocktKtService.model.reptilecall.AkshareStockListResponse
 import org.springframework.core.ParameterizedTypeReference
 import org.springframework.http.HttpMethod
 import org.springframework.stereotype.Component
@@ -40,8 +40,9 @@ class AkshareClient(
             )
             val body = resp.body
             if (body == null || body.code != SUCCESS_CODE) {
+                // 三方的 code / msg 只进日志，不拼进对外文案（避免把上游内部细节暴露给调用方）
                 log.error("akshare {} 业务失败 code={} msg={}", STOCK_LIST_PATH, body?.code, body?.msg)
-                throw BizException.systemError("股票列表获取失败：${body?.msg ?: "三方返回为空"}")
+                throw BizException.upstreamError("股票列表获取失败，请稍后重试")
             }
             val items = body.data?.items ?: emptyList()
             log.info(
@@ -54,19 +55,19 @@ class AkshareClient(
                 "akshare {} 三方返回错误 status={} body={}",
                 STOCK_LIST_PATH, e.rawStatusCode, e.responseBodyAsString, e
             )
-            throw BizException.systemError("股票列表服务返回错误（HTTP ${e.rawStatusCode}）", e)
+            throw BizException.upstreamError("股票列表服务返回错误，请稍后重试", e)
         } catch (e: ResourceAccessException) {
             log.error(
                 "akshare {} 网络异常 url={} cost={}ms",
                 STOCK_LIST_PATH, url, System.currentTimeMillis() - start, e
             )
-            throw BizException.systemError("股票列表服务连接失败，请稍后重试", e)
+            throw BizException.upstreamError("股票列表服务连接失败，请稍后重试", e)
         } catch (e: RestClientException) {
             log.error(
                 "akshare {} 调用异常 url={} cost={}ms",
                 STOCK_LIST_PATH, url, System.currentTimeMillis() - start, e
             )
-            throw BizException.systemError("股票列表服务暂不可用，请稍后重试", e)
+            throw BizException.upstreamError("股票列表服务暂不可用，请稍后重试", e)
         }
     }
 }

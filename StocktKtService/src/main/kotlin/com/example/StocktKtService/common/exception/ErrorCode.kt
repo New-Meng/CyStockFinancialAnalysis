@@ -27,6 +27,15 @@ enum class ErrorCode(val code: Int, val message: String) {
     /** 请求方法不支持 */
     METHOD_NOT_ALLOWED(405, "请求方法不支持"),
 
+    /** 请求与当前状态冲突，例如同一个同步任务正在执行 */
+    CONFLICT(409, "请求冲突，操作正在执行中"),
+
     /** 未捕获的系统异常，对外不暴露堆栈细节 */
-    SYSTEM_ERROR(500, "系统繁忙，请稍后重试");
+    SYSTEM_ERROR(500, "系统繁忙，请稍后重试"),
+
+    /**
+     * 依赖的外部服务（如 akshare 爬虫服务）不可用、超时或返回异常。
+     * 与 SYSTEM_ERROR 分开，调用方才能区分「我们自己挂了」还是「上游挂了」。
+     */
+    UPSTREAM_ERROR(502, "外部数据服务暂不可用，请稍后重试");
 }

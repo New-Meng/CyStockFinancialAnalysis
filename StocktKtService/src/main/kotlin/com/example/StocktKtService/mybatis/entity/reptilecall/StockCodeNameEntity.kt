@@ -23,6 +23,12 @@ data class StockCodeNameEntity(
     /** 股票名称，如 贵州茅台 */
     var name: String = "",
 
-    /** 市场类型，A / B / H */
-    var type: String = "A"
+    /** 证券类型：A（A 股）/ B（B 股） */
+    var type: String = "A",
+
+    /** 交易所英文代码：sh / sz / bj */
+    var bourse: String = "",
+
+    /** 交易所中文名称，如 上海证券交易所 */
+    var bourseName: String = ""
 )

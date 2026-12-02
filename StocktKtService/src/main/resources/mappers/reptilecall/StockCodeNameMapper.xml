@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载，
+  因此必须位于 src/main/resources/mappers/ 下（不能放 src/main/kotlin）。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockCodeNameMapper">
+
+    <!--
+      id 必须等于接口方法名 upsertBatch。
+      一次 INSERT 写入整批数据，依赖表上的唯一索引 uk_code：
+        code 不存在 -> 新增
+        code 已存在 -> 只更新 name / type / bourse / bourse_name，
+                       id 与 created_at 保持不变
+      因此同一份数据重复同步不会产生重复行。
+
+      注意：列清单与 VALUES 里的占位符必须一一对应（5 列 5 个值），
+      少写一个会直接报 Column count doesn't match value count。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_code_name (code, name, type, bourse, bourse_name)
+        VALUES
+        <!-- collection="list" 对应接口上的 @Param("list")，item 是循环变量名 -->
+        <foreach collection="list" item="it" separator=",">
+            (#{it.code}, #{it.name}, #{it.type}, #{it.bourse}, #{it.bourseName})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        name = VALUES(name), type = VALUES(type),
+        bourse = VALUES(bourse), bourse_name = VALUES(bourse_name)
+    </insert>
+
+</mapper>

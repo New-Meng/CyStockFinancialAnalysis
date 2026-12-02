@@ -26,5 +26,18 @@ class BizException(
             message: String = ErrorCode.SYSTEM_ERROR.message,
             cause: Throwable? = null
         ): BizException = BizException(ErrorCode.SYSTEM_ERROR.code, message, cause)
+
+        /**
+         * 外部依赖失败的统一出口。
+         * message 是给调用方看的文案，三方返回的原始错误码/报文放 cause，不要拼进 message。
+         */
+        fun upstreamError(
+            message: String = ErrorCode.UPSTREAM_ERROR.message,
+            cause: Throwable? = null
+        ): BizException = BizException(ErrorCode.UPSTREAM_ERROR.code, message, cause)
+
+        /** 并发冲突：同一操作正在执行中 */
+        fun conflict(message: String = ErrorCode.CONFLICT.message): BizException =
+            BizException(ErrorCode.CONFLICT.code, message)
     }
 }
