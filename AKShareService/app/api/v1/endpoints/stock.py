@@ -16,7 +16,12 @@ from app.services.stock_service import StockDataUnavailableError, StockService
 
 router = APIRouter(prefix="/stocks", tags=["股票"])
 
-@router.get("/get-stock-list", summary="获取股票列表")
+@router.get(
+    "/get-stock-list",
+    response_model=StockNameCodeListResponse,
+    summary="获取股票列表",
+    response_description="返回标准化的股票列表响应体。",
+)
 def get_stock_list(
     stock_service: StockService = Depends(get_stock_service),
 ) -> StockNameCodeListResponse:

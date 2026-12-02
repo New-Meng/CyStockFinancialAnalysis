@@ -6,8 +6,19 @@ from pydantic import BaseModel, Field
 # 获取名称和code码的响应模型
 class StockCodeMapName(BaseModel):
     code: str = Field(description="股票代码。", examples=["600519"])
-    name: str = Field(description="股票名称。", examples=["中国平安"])
-    type: str = Field(description="股票类型。", examples=["A"])
+    name: str = Field(description="股票名称。", examples=["贵州茅台"])
+    type: str = Field(
+        description="股票类型：`A`=A 股，`B`=B 股。",
+        examples=["A", "B"],
+    )
+    bourse: str = Field(
+        description="交易所标识：`sh`=上交所，`sz`=深交所，`bj`=北交所。",
+        examples=["sh", "sz", "bj"],
+    )
+    bourse_name: str = Field(
+        description="交易所中文全称。",
+        examples=["上海证券交易所"],
+    )
 
 class StockNameCodeListData(BaseModel):
     items: list[StockCodeMapName] = Field(description="股票名称和代码映射列表。")

@@ -51,6 +51,8 @@ class ToMarketSymbolTest(unittest.TestCase):
     def test_B股(self) -> None:
         self.assertEqual(to_market_symbol("900901"), "sh900901")
         self.assertEqual(to_market_symbol("200002"), "sz200002")
+        # 深市 B 股不只有 200 开头，201 也属于 B 股（如 201872 招港B）
+        self.assertEqual(to_market_symbol("201872"), "sz201872")
 
     def test_非股票号段直接报错(self) -> None:
         # 基金、可转债、债券不在服务范围内，直接报错而不是猜前缀。

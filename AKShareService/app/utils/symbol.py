@@ -14,8 +14,8 @@ _DIGITS_RE = re.compile(r"(\d{6})")
 _PREFIX_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     # 沪市 A 股：主板 600/601/603/605、科创板 688/689（含 CDR）；B 股 900
     (("600", "601", "603", "605", "688", "689", "900"), "sh"),
-    # 深市 A 股：主板 000/001/002/003/004（002 为原中小板）、创业板 300/301/302；B 股 200
-    (("000", "001", "002", "003", "004", "300", "301", "302", "200"), "sz"),
+    # 深市 A 股：主板 000/001/002/003/004（002 为原中小板）、创业板 300/301/302；B 股 20x
+    (("000", "001", "002", "003", "004", "300", "301", "302", "20"), "sz"),
     # 北交所：430/83x/87x/88x，以及 2024 年启用的 920 号段
     (("43", "83", "87", "88", "920"), "bj"),
 )
@@ -37,6 +37,37 @@ def _match_market_prefix(code: str) -> str | None:
         if code.startswith(heads):
             return prefix
     return None
+
+
+def market_of(symbol: str) -> str | None:
+    """判断代码属于哪个交易所，返回 sh/sz/bj；格式非法或号段未收录时返回 None。
+
+    与 to_market_symbol 的区别：这个函数不抛异常，供批量场景（如股票列表）逐个打标使用。
+    """
+    try:
+        code = normalize_symbol(symbol)
+    except ValueError:
+        return None
+    return _match_market_prefix(code)
+
+
+# 交易所标识 -> 中文全称，用于对外展示 bourse_name 字段。
+BOURSE_NAMES: dict[str, str] = {
+    "sh": "上海证券交易所",
+    "sz": "深圳证券交易所",
+    "bj": "北京证券交易所",
+    "unknown": "未知交易所",
+}
+
+
+def bourse_of(symbol: str) -> str:
+    """返回交易所标识 sh/sz/bj，无法判定时返回 unknown（不抛异常）。"""
+    return market_of(symbol) or "unknown"
+
+
+def bourse_name_of(bourse: str) -> str:
+    """把交易所标识转成中文全称，未收录的标识返回「未知交易所」。"""
+    return BOURSE_NAMES.get(bourse, BOURSE_NAMES["unknown"])
 
 
 def to_market_symbol(symbol: str) -> str:

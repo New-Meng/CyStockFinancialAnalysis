@@ -56,6 +56,34 @@ def _price_df() -> pd.DataFrame:
     )
 
 
+def _stock_list_df() -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "code": "600519",
+                "name": "贵州茅台",
+                "type": "A",
+                "bourse": "sh",
+                "bourse_name": "上海证券交易所",
+            },
+            {
+                "code": "920002",
+                "name": "北交所样例",
+                "type": "A",
+                "bourse": "bj",
+                "bourse_name": "北京证券交易所",
+            },
+            {
+                "code": "900901",
+                "name": "云赛B股",
+                "type": "B",
+                "bourse": "sh",
+                "bourse_name": "上海证券交易所",
+            },
+        ]
+    )
+
+
 class _FakeClient:
     def __init__(self, error: Exception | None = None) -> None:
         self._error = error
@@ -82,6 +110,11 @@ class _FakeClient:
         if self._error is not None:
             raise self._error
         return _price_df()
+
+    def fetch_get_stock_name_code(self) -> pd.DataFrame:
+        if self._error is not None:
+            raise self._error
+        return _stock_list_df()
 
 
 class StockApiTest(unittest.TestCase):
@@ -115,9 +148,23 @@ class StockApiTest(unittest.TestCase):
         )
         self.assertEqual(body["data"]["meta"]["source"], "akshare")
 
-    def test_非法代码返回400(self) -> None:
+    def test_股票列表区分AB股与交易所(self) -> None:
         self._override()
 
+        response = self.client.get("/api/v1/stocks/get-stock-list")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["data"]["total"], 3)
+        first = body["data"]["items"][0]
+        self.assertEqual(first["type"], "A")
+        self.assertEqual(first["bourse"], "sh")
+        self.assertEqual(first["bourse_name"], "上海证券交易所")
+        self.assertEqual(body["data"]["items"][1]["bourse"], "bj")
+        self.assertEqual(body["data"]["items"][2]["type"], "B")
+
+    def test_非法代码返回400(self) -> None:
+        self._override()
         response = self.client.get(
             "/api/v1/stocks/stock-data-single", params={"symbol": "abc"}
         )

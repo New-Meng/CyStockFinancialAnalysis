@@ -5,7 +5,11 @@ from __future__ import annotations
 import akshare as ak
 import pandas as pd
 
-from app.utils.symbol import to_market_symbol
+from app.utils.symbol import bourse_name_of, bourse_of, to_market_symbol
+
+# 股票列表统一列顺序：三个来源（A 股、沪 B、深 B）合并前先对齐列，避免 concat 出错列。
+_STOCK_LIST_COLUMNS = ["code", "name", "type", "bourse", "bourse_name"]
+
 
 
 class AKShareClientError(Exception):
@@ -75,18 +79,21 @@ class AKShareClient:
 
     # 获取所有股票名称和代码
     def fetch_get_stock_name_code(self) -> pd.DataFrame:
-        """调用 akshare 获取股票名称和代码接口，返回原始 DataFrame。"""
+        """调用 akshare 获取股票名称和代码接口，返回带交易所标识的 DataFrame。"""
         try:
             frames = []
+            # 1. A 股：沪深主板、科创板、创业板、北交所
             dfA: pd.DataFrame = ak.stock_info_a_code_name()
             dfA = dfA.rename(columns={"code": "code", "name": "name"})
             dfA["code"] = dfA["code"].astype(str).str.zfill(6)
             # 同花顺可能带 sh/sz 前缀，统一剥成6位
             dfA["code"] = dfA["code"].str[-6:]
             dfA["type"] = "A"
-            frames.append(dfA[["code", "name", "type"]])
+            dfA["bourse"] = dfA["code"].map(bourse_of)
+            dfA["bourse_name"] = dfA["bourse"].map(bourse_name_of)
+            frames.append(dfA[_STOCK_LIST_COLUMNS])
 
-              # 2. 上交所 B 股
+            # 2. 上交所 B 股
             sh_b = ak.stock_info_sh_name_code(symbol="主板B股")
             # 不同 akshare 版本列名可能是：证券代码 / SECURITY_CODE_B / 公司代码
             code_col = next((c for c in ["SECURITY_CODE_B", "证券代码", "公司代码"] if c in sh_b.columns), None)
@@ -94,19 +101,23 @@ class AKShareClient:
 
             sh_b["code"] = sh_b[code_col].astype(str).str.zfill(6)
             sh_b["name"] = sh_b[name_col].astype(str)
-            sh_b["type"] = "B_SH"
-            frames.append(sh_b[["code", "name", "type"]])
+            sh_b["type"] = "B"
+            sh_b["bourse"] = sh_b["code"].map(bourse_of)
+            sh_b["bourse_name"] = sh_b["bourse"].map(bourse_name_of)
+            frames.append(sh_b[_STOCK_LIST_COLUMNS])
 
             # 3. 深交所 B 股
             sz_b = ak.stock_info_sz_name_code(symbol="B股列表")
             sz_b["code"] = sz_b["B股代码"].astype(str).str.zfill(6)
             sz_b["name"] = sz_b["B股简称"].astype(str)
-            sz_b["type"] = "B_SZ"
-            frames.append(sz_b[["code", "name", "type"]])
+            sz_b["type"] = "B"
+            sz_b["bourse"] = sz_b["code"].map(bourse_of)
+            sz_b["bourse_name"] = sz_b["bourse"].map(bourse_name_of)
+            frames.append(sz_b[_STOCK_LIST_COLUMNS])
 
             # 合并 + 去重（按 code）
             final_df = pd.concat(frames, ignore_index=True)
-            final_df = final_df.drop_duplicates(subset=["code"]).reset_index(drop=True)     
+            final_df = final_df.drop_duplicates(subset=["code"]).reset_index(drop=True)
         except Exception as exc:  # noqa: BLE001 akshare 抛出的异常类型不稳定，统一收口
             raise AKShareClientError(f"akshare 查询股票名称和代码失败：{exc}") from exc
 

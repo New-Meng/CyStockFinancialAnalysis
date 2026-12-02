@@ -102,6 +102,47 @@ class AKShareClientTest(unittest.TestCase):
         self.assertIn("无法判断", str(ctx.exception))
         mock_func.assert_not_called()
 
+    @patch("app.providers.akshare.client.ak.stock_info_sz_name_code")
+    @patch("app.providers.akshare.client.ak.stock_info_sh_name_code")
+    @patch("app.providers.akshare.client.ak.stock_info_a_code_name")
+    def test_股票列表区分AB股与交易所(
+        self,
+        mock_a: object,
+        mock_sh_b: object,
+        mock_sz_b: object,
+    ) -> None:
+        mock_a.return_value = pd.DataFrame(
+            {
+                "code": ["600519", "000001", "300750", "920002"],
+                "name": ["贵州茅台", "平安银行", "宁德时代", "北交所样例"],
+            }
+        )
+        mock_sh_b.return_value = pd.DataFrame(
+            {"SECURITY_CODE_B": ["900901"], "证券简称": ["云赛B股"]}
+        )
+        mock_sz_b.return_value = pd.DataFrame(
+            {"B股代码": ["200002"], "B股简称": ["万科B"]}
+        )
+
+        df = AKShareClient().fetch_get_stock_name_code()
+        rows = {r["code"]: r for r in df.to_dict(orient="records")}
+
+        # A 股：type 只有 A，交易所信息由 bourse / bourse_name 承载
+        self.assertEqual(rows["600519"]["type"], "A")
+        self.assertEqual(rows["600519"]["bourse"], "sh")
+        self.assertEqual(rows["600519"]["bourse_name"], "上海证券交易所")
+        self.assertEqual(rows["000001"]["bourse"], "sz")
+        self.assertEqual(rows["000001"]["bourse_name"], "深圳证券交易所")
+        self.assertEqual(rows["300750"]["bourse"], "sz")
+        self.assertEqual(rows["920002"]["bourse"], "bj")
+        self.assertEqual(rows["920002"]["bourse_name"], "北京证券交易所")
+
+        # B 股同样是 type=B，交易所靠 bourse 区分
+        self.assertEqual(rows["900901"]["type"], "B")
+        self.assertEqual(rows["900901"]["bourse"], "sh")
+        self.assertEqual(rows["200002"]["type"], "B")
+        self.assertEqual(rows["200002"]["bourse"], "sz")
+
 
 if __name__ == "__main__":
     unittest.main()
