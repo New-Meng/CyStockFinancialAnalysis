@@ -4,6 +4,11 @@ import com.example.StocktKtService.client.AkshareClient
 import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecallModel.ReptileCallMockData
 import com.example.StocktKtService.model.reptilecallModel.StockCodeMapNameResult
+
+import com.example.StocktKtService.mybatis.entity.reptilecall.StockCodeNameEntity
+import com.example.StocktKtService.mybatis.mapper.reptilecall.StockCodeNameMapper
+
+
 import org.springframework.stereotype.Service
 
 /**
@@ -14,7 +19,8 @@ import org.springframework.stereotype.Service
  */
 @Service
 class ReptileCallService(
-    private val AkshareClient: AkshareClient
+    private val AkshareClient: AkshareClient,
+    private val stockCodeNameMapper: StockCodeNameMapper
 ) {
 
     private val log = logger()
@@ -32,19 +38,31 @@ class ReptileCallService(
     }
 
     fun getStockCodeMapNameList(): List<StockCodeMapNameResult> {
+        // 1) 拉取 + 整形：你现有逻辑，一行不动
         val raw = AkshareClient.getStockList()
         val result = raw.asSequence()
             .filter { it.code.isNotBlank() && it.name.isNotBlank() }
-            .map {
-                StockCodeMapNameResult(
-                    code = it.code.trim(),
-                    name = it.name.trim(),
-                    type = it.type.trim().uppercase()
-                )
-            }
+            .map { StockCodeMapNameResult(it.code.trim(), it.name.trim(), it.type.trim().uppercase()) }
             .distinctBy { it.code }
             .toList()
         log.info("股票列表整形完成 raw={} result={}", raw.size, result.size)
-        return result
+
+        // 2) 空数据保护：上游抽风返回空时，绝不能往下走
+        if (result.isEmpty()) {
+            log.warn("akshare 返回空列表，跳过落库")
+            return emptyList()
+        }
+
+        // 3) 分批落库：一次 INSERT 拼 5658 行会顶到 max_allowed_packet
+        val batches = result.chunked(500)          // ② 分批
+        batches.forEachIndexed { idx, batch ->
+            val affected = stockCodeNameMapper.upsertBatch(   // ③ 批量 upsert
+                batch.map { StockCodeNameEntity(code = it.code, name = it.name, type = it.type) }
+            )
+            log.info("落库批次 {}/{} size={} affected={}", idx + 1, batches.size, batch.size, affected)
+        }
+        log.info("股票列表落库完成 size={} batches={}", result.size, batches.size)
+
+        return result        // ④ 返回值：见下面第五节，建议换掉
     }
 }
