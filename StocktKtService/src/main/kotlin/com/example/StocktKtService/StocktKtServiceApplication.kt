@@ -7,6 +7,6 @@ import org.springframework.boot.runApplication
 class StocktKtServiceApplication
 
 fun main(args: Array<String>) {
-    println(123)
+    println("kt服务已启动")
     runApplication<StocktKtServiceApplication>(*args)
 }

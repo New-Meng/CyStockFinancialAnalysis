@@ -39,5 +39,14 @@ class BizException(
         /** 并发冲突：同一操作正在执行中 */
         fun conflict(message: String = ErrorCode.CONFLICT.message): BizException =
             BizException(ErrorCode.CONFLICT.code, message)
+
+        /**
+         * 本地数据库不可用的统一出口。
+         * 与 upstreamError() 并列：本地库没准备好时不该报「外部数据服务不可用」。
+         */
+        fun localDbError(
+            message: String = ErrorCode.LOCAL_DB_ERROR.message,
+            cause: Throwable? = null
+        ): BizException = BizException(ErrorCode.LOCAL_DB_ERROR.code, message, cause)
     }
 }

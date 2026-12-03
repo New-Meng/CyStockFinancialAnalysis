@@ -37,5 +37,8 @@ enum class ErrorCode(val code: Int, val message: String) {
      * 依赖的外部服务（如 akshare 爬虫服务）不可用、超时或返回异常。
      * 与 SYSTEM_ERROR 分开，调用方才能区分「我们自己挂了」还是「上游挂了」。
      */
-    UPSTREAM_ERROR(502, "外部数据服务暂不可用，请稍后重试");
+    UPSTREAM_ERROR(502, "外部数据服务暂不可用，请稍后重试"),
+
+
+    LOCAL_DB_ERROR(503, "本地数据库尚未就绪，请稍后重试");
 }

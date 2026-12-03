@@ -44,7 +44,8 @@ class StockDataSyncService(
     private val shareholderTotalMapper: StockShareholderTotalMapper,
     private val stockPriceDailyMapper: StockPriceDailyMapper,
     private val financialIndicatorMapper: StockFinancialIndicatorMapper,
-    private val shareOutBonusMapper: StockShareOutBonusMapper
+    private val shareOutBonusMapper: StockShareOutBonusMapper,
+    private val dbTableProbeService: DbTableProbeService,
 ) {
 
     private val log = logger()

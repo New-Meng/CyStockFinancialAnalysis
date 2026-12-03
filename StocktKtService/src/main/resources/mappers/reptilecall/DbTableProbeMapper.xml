@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+    "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载，
+  因此必须位于 src/main/resources/mappers/ 下（不能放 src/main/kotlin）。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.DbTableProbeMapper">
+
+    <!--
+      查当前库里真实存在的表名。
+
+      table_schema = DATABASE() 必须带：
+      不带会返回所有库（含 information_schema、mysql、performance_schema 自身）
+      的表，既不是当前库的表，判出来的「就绪」也是错的。
+
+      表名作为列值比较，用 #{} 预编译，不涉及标识符拼接，无注入面。
+    -->
+    <select id="selectExistingTableNames" resultType="java.lang.String">
+        SELECT table_name
+        FROM information_schema.tables
+        WHERE table_schema = DATABASE()
+        AND table_name IN
+        <foreach collection="names" item="n" open="(" separator="," close=")">#{n}</foreach>
+    </select>
+
+</mapper>
