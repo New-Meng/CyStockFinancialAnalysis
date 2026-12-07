@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockSyncTaskMapper">
+
+    <!--
+      项目没有开启 map-underscore-to-camel-case，查询必须靠 resultMap 显式映射，
+      否则 task_type / cost_ms 这些列会静默映射不上（值为 null，不报错）。
+    -->
+    <resultMap id="SyncTaskResultMap" type="com.example.StocktKtService.mybatis.entity.reptilecall.StockSyncTaskEntity">
+        <id property="id" column="id"/>
+        <result property="code" column="code"/>
+        <result property="taskType" column="task_type"/>
+        <result property="status" column="status"/>
+        <result property="saved" column="saved"/>
+        <result property="skipped" column="skipped"/>
+        <result property="batches" column="batches"/>
+        <result property="costMs" column="cost_ms"/>
+        <result property="errorMsg" column="error_msg"/>
+        <result property="attemptCount" column="attempt_count"/>
+        <result property="startedAt" column="started_at"/>
+        <result property="finishedAt" column="finished_at"/>
+        <result property="lastSuccessAt" column="last_success_at"/>
+    </resultMap>
+
+    <!--
+      幂等键 uk_code_task_type = (code, task_type)。
+      attempt_count 的自增由调用方控制：一次执行会 upsert 两次（RUNNING / 终态），
+      如果无条件自增，计数会翻倍。所以增量走 #{attemptIncrement}（RUNNING=1、终态=0），
+      而这个入参不是表字段，只是 upsert 的计算参数。
+
+      **这里刻意不写 last_success_at**：upsert 在写 RUNNING 时也要执行，若带上这一列，
+      每次开始同步都会把上次的成功时间清成 null，股票会被误判成「从没跑过」而
+      一直排在轮转队首。它只由 updateLastSuccessAt 单独更新。
+    -->
+    <insert id="upsert">
+        INSERT INTO stock_sync_task
+        (code, task_type, status, saved, skipped, batches, cost_ms, error_msg,
+         attempt_count, started_at, finished_at)
+        VALUES
+        (#{code,jdbcType=VARCHAR},
+         #{taskType,jdbcType=VARCHAR},
+         #{status,jdbcType=VARCHAR},
+         #{saved,jdbcType=INTEGER},
+         #{skipped,jdbcType=INTEGER},
+         #{batches,jdbcType=INTEGER},
+         #{costMs,jdbcType=BIGINT},
+         #{errorMsg,jdbcType=VARCHAR},
+         1,
+         #{startedAt,jdbcType=TIMESTAMP},
+         #{finishedAt,jdbcType=TIMESTAMP})
+        ON DUPLICATE KEY UPDATE
+        status = VALUES(status),
+        saved = VALUES(saved),
+        skipped = VALUES(skipped),
+        batches = VALUES(batches),
+        cost_ms = VALUES(cost_ms),
+        error_msg = VALUES(error_msg),
+        attempt_count = attempt_count + #{attemptIncrement,jdbcType=INTEGER},
+        started_at = VALUES(started_at),
+        finished_at = VALUES(finished_at)
+    </insert>
+
+    <!--
+      按 task_type 排序而不是 created_at：任务类型是固定枚举，
+      字典序恰好是稳定的，排查时每次看到的顺序一致，肉眼比对更省力。
+    -->
+    <select id="selectByCode" resultMap="SyncTaskResultMap">
+        SELECT id, code, task_type, status, saved, skipped, batches, cost_ms,
+               error_msg, attempt_count, started_at, finished_at, last_success_at
+        FROM stock_sync_task
+        WHERE code = #{code}
+        ORDER BY task_type
+    </select>
+
+    <!--
+      只更新该股票的全部任务行：三块都成功时，这只股票整体数据都是「此刻」的了。
+      调用方保证只在 allSuccess 时调用，所以这里不需要再判 status。
+    -->
+    <update id="updateLastSuccessAt">
+        UPDATE stock_sync_task
+        SET last_success_at = #{lastSuccessAt,jdbcType=TIMESTAMP}
+        WHERE code = #{code}
+    </update>
+    <!--
+      第一阶段候选：本轮开始前还没成功过的全部股票，不设条数上限（一次跑全量）。
+
+      判据 last_success_at IS NULL OR < since，since = 本轮启动时刻：
+      正常启动时全市场都在候选里（上次成功的时刻必然早于本轮开始）；
+      运行期间被别的请求同步成功的股票（last_success_at 被刷成「现在」> since）不会混进来。
+
+      **这里没有断点续跑**：进程中断后重新 start，since 会变成新的「现在」，
+      已成功过的股票仍满足 < since，会被重新扫一遍。这是「一轮 = 扫一遍全家」的必然结果。
+
+      第二排序键 finished_at 是防「永久失败的股票霸占队首」：
+      它们 last_success_at 恒为 NULL，但刚尝试过一次，finished_at 较新，
+      于是让位给真正从没跑过的股票。
+      （注意：写 RUNNING 时 finished_at 为 NULL，所以「正在跑/被杀」的行会排在 1970 附近，
+        这正好符合「结果不可信、该优先重跑」的预期。）
+
+      ORDER BY 用表达式包住了列，索引无法使用，走全表 filesort。
+      表规模 5000 只 × 3 块 = 1.5 万行，代价可以忽略；不要为此加索引（加了也无效）。
+    -->
+    <select id="selectStalestSince" resultType="java.lang.String">
+        SELECT c.code
+        FROM stock_code_name c
+        LEFT JOIN stock_sync_task t
+               ON t.code = c.code AND t.task_type = #{taskType,jdbcType=VARCHAR}
+        WHERE t.last_success_at IS NULL
+           OR t.last_success_at &lt; #{since,jdbcType=TIMESTAMP}
+        ORDER BY COALESCE(t.last_success_at, '1970-01-01 00:00:00') ASC,
+                 COALESCE(t.finished_at, '1970-01-01 00:00:00') ASC
+    </select>
+
+    <!--
+      第二阶段候选：本轮没成功的股票，用于重试。
+
+      status IN ('FAILED','RUNNING')：
+      - FAILED  = 本轮跑过但失败；
+      - RUNNING = 同步途中被杀，finished_at 为 NULL（写 RUNNING 时不带这一列），
+                  属于「结果不可信」，必须一起重跑，只查 FAILED 会漏掉它们。
+
+      不加 task_type 过滤是有意的：任一块失败就要整只重跑，
+      而失败的那块未必是 SHAREHOLDER_TOTAL。
+
+      三块全成功的股票所有行都是 SUCCESS，自然被排除，不需要额外判 last_success_at。
+    -->
+    <select id="selectRetryCodesSince" resultType="java.lang.String">
+        SELECT DISTINCT code
+        FROM stock_sync_task
+        WHERE status IN ('FAILED', 'RUNNING')
+          AND (finished_at IS NULL OR finished_at &gt;= #{since,jdbcType=TIMESTAMP})
+    </select>
+
+</mapper>

@@ -28,4 +28,12 @@ interface StockCodeNameMapper {
      *         新增算 1、更新算 2、值未变算 0，所以这个数不等于 list.size
      */
     fun upsertBatch(@Param("list") list: List<StockCodeNameEntity>): Int
+
+    /**
+     * 股票总只数。
+     *
+     * 批量同步用它判断「有没有可跑的股票」：表建好了但是空的，跑批会一次都不执行就
+     * 以 FINISHED 结束，调用方从接口上看不出「是跑完了还是没数据」，这属于必须当场拒绝的静默错误。
+     */
+    fun countAll(): Long
 }

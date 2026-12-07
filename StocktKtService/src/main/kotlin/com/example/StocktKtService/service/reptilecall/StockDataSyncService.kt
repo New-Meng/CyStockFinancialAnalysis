@@ -28,7 +28,7 @@ import java.util.regex.Pattern
  * 与 ReptileCallService（股票列表）保持同一套做法：本服务不直接爬数据，
  * 只把请求转发给 Python 爬虫服务、做字段整形，再按唯一索引幂等写入。
  *
- * 三个刻意的设计选择：
+ * 四个刻意的设计选择：
  * 1. **一个任务一个互斥标记**。四个任务写四张不相关的表，共用一个锁只会让互不相干的
  *    请求互相排队。互斥只防「同一任务被并发重试」这种放大上游压力的场景；
  *    单实例有效，将来多实例部署要换成分布式锁。
@@ -37,6 +37,9 @@ import java.util.regex.Pattern
  *    每批 upsert 是单条 multi-values INSERT，本身原子，且幂等可重跑，不需要跨批事务。
  * 3. **失败不吞行，只跳过脏行并计数**。缺主键（没日期、没指标名）的行无法幂等落库，
  *    只能跳过，跳过的条数在结果里返回、日志里留痕，避免「同步成功但少了 200 行」这种静默错误。
+ * 4. **全量同步进行中，同 code 的单任务调用直接拒绝**（见 [ensureNotFullSyncing]）。
+ *    否则全量同步和自己手动补数会同时打同一只股票的上游，白白翻倍压力；
+ *    而且这种写入是幂等的，并发跑的收益为零、风险不为零。
  */
 @Service
 class StockDataSyncService(
@@ -46,6 +49,7 @@ class StockDataSyncService(
     private val financialIndicatorMapper: StockFinancialIndicatorMapper,
     private val shareOutBonusMapper: StockShareOutBonusMapper,
     private val dbTableProbeService: DbTableProbeService,
+    private val fullSyncGuard: StockFullSyncGuard,
 ) {
 
     private val log = logger()
@@ -61,9 +65,10 @@ class StockDataSyncService(
      * 幂等键 (code, end_date)：同一只股票同一个统计截止日只有一条，
      * 上游每次返回的是全量历史，所以「增量更新」同样靠 upsert 完成。
      */
-    fun syncShareholderTotal(symbol: String): SyncResult =
-        guarded(shareholderSyncing, "股东户数同步") {
-            val requestCode = requireCode(symbol)
+    fun syncShareholderTotal(symbol: String): SyncResult {
+        val requestCode = requireCode(symbol)
+        ensureNotFullSyncing(requestCode)
+        return guarded(shareholderSyncing, "股东户数同步") {
             val start = System.currentTimeMillis()
 
             val data = akshareClient.getShareholderTotal(requestCode)
@@ -95,6 +100,7 @@ class StockDataSyncService(
 
             save("股东户数", raw.size, rows, shareholderTotalMapper::upsertBatch, start)
         }
+    }
 
     /**
      * 同步指定区间的日线行情（三方 /get-stock-price）。
@@ -108,51 +114,54 @@ class StockDataSyncService(
         startDate: LocalDate?,
         endDate: LocalDate?,
         adjust: String
-    ): SyncResult = guarded(priceSyncing, "股价同步") {
+    ): SyncResult {
         val code = requireCode(symbol)
-        val normalizedAdjust = adjust.trim().lowercase()
-        if (normalizedAdjust !in ADJUST_VALUES) {
-            throw BizException.badRequest("复权方式只支持不传、qfq（前复权）、hfq（后复权）")
-        }
-        // 本地先挡一次，省掉一次必然失败的上游调用；三方也有同一层校验，属于双保险
-        if (startDate != null && endDate != null && startDate.isAfter(endDate)) {
-            throw BizException.badRequest("开始日期不能晚于结束日期")
-        }
+        ensureNotFullSyncing(code)
+        return guarded(priceSyncing, "股价同步") {
+            val normalizedAdjust = adjust.trim().lowercase()
+            if (normalizedAdjust !in ADJUST_VALUES) {
+                throw BizException.badRequest("复权方式只支持不传、qfq（前复权）、hfq（后复权）")
+            }
+            // 本地先挡一次，省掉一次必然失败的上游调用；三方也有同一层校验，属于双保险
+            if (startDate != null && endDate != null && startDate.isAfter(endDate)) {
+                throw BizException.badRequest("开始日期不能晚于结束日期")
+            }
 
-        val start = System.currentTimeMillis()
-        val data = akshareClient.getStockPrice(
-            symbol = code,
-            startDate = startDate?.format(ISO_DATE),
-            endDate = endDate?.format(ISO_DATE),
-            adjust = normalizedAdjust
-        )
-        val raw = data.items ?: emptyList()
-        // 复权方式以三方回显为准，回显为空就用入参，保证落库的 adjust 和唯一索引一致
-        val savedAdjust = data.adjust.trim().lowercase().ifEmpty { normalizedAdjust }
-
-        val rows = raw.mapNotNull { item ->
-            val tradeDate = item.date.toLocalDateOrNull() ?: return@mapNotNull null
-            StockPriceDailyEntity(
-                code = code,
-                tradeDate = tradeDate,
-                adjust = savedAdjust,
-                openPrice = item.open,
-                closePrice = item.close,
-                highPrice = item.high,
-                lowPrice = item.low,
-                volume = item.volume,
-                turnover = item.turnover,
-                amount = item.amount
+            val start = System.currentTimeMillis()
+            val data = akshareClient.getStockPrice(
+                symbol = code,
+                startDate = startDate?.format(ISO_DATE),
+                endDate = endDate?.format(ISO_DATE),
+                adjust = normalizedAdjust
             )
-        }.distinctBy { it.tradeDate }
+            val raw = data.items ?: emptyList()
+            // 复权方式以三方回显为准，回显为空就用入参，保证落库的 adjust 和唯一索引一致
+            val savedAdjust = data.adjust.trim().lowercase().ifEmpty { normalizedAdjust }
 
-        // 腾讯接口是减法式前复权，早年数据会出现负价格（已知数据源问题，不是我们算错）。
-        // 不修正、不丢弃，只在日志里留个记号，避免以后有人用 qfq 序列做收益率时被坑。
-        if (savedAdjust == "qfq" && rows.any { (it.closePrice ?: BigDecimal.ZERO) < BigDecimal.ZERO }) {
-            log.warn("股价 前复权出现负价格 code={} rows={}（腾讯减法式复权已知问题，勿用该序列算收益率）", code, rows.size)
+            val rows = raw.mapNotNull { item ->
+                val tradeDate = item.date.toLocalDateOrNull() ?: return@mapNotNull null
+                StockPriceDailyEntity(
+                    code = code,
+                    tradeDate = tradeDate,
+                    adjust = savedAdjust,
+                    openPrice = item.open,
+                    closePrice = item.close,
+                    highPrice = item.high,
+                    lowPrice = item.low,
+                    volume = item.volume,
+                    turnover = item.turnover,
+                    amount = item.amount
+                )
+            }.distinctBy { it.tradeDate }
+
+            // 腾讯接口是减法式前复权，早年数据会出现负价格（已知数据源问题，不是我们算错）。
+            // 不修正、不丢弃，只在日志里留个记号，避免以后有人用 qfq 序列做收益率时被坑。
+            if (savedAdjust == "qfq" && rows.any { (it.closePrice ?: BigDecimal.ZERO) < BigDecimal.ZERO }) {
+                log.warn("股价 前复权出现负价格 code={} rows={}（腾讯减法式复权已知问题，勿用该序列算收益率）", code, rows.size)
+            }
+
+            save("股价", raw.size, rows, stockPriceDailyMapper::upsertBatch, start)
         }
-
-        save("股价", raw.size, rows, stockPriceDailyMapper::upsertBatch, start)
     }
 
     /**
@@ -160,9 +169,10 @@ class StockDataSyncService(
      *
      * 数据量级：单只股票约 50 个报告期 × 24 个指标 ≈ 1200 行，按 500 一批共 3 批。
      */
-    fun syncStockIndicator(symbol: String): SyncResult =
-        guarded(indicatorSyncing, "关键指标同步") {
-            val requestCode = requireCode(symbol)
+    fun syncStockIndicator(symbol: String): SyncResult {
+        val requestCode = requireCode(symbol)
+        ensureNotFullSyncing(requestCode)
+        return guarded(indicatorSyncing, "关键指标同步") {
             val start = System.currentTimeMillis()
 
             val data = akshareClient.getStockQuote(requestCode)
@@ -189,6 +199,7 @@ class StockDataSyncService(
 
             save("关键指标", raw.size, rows, financialIndicatorMapper::upsertBatch, start)
         }
+    }
 
     /**
      * 同步历史分红（三方 /get-share-out-bonus）。
@@ -196,9 +207,10 @@ class StockDataSyncService(
      * 不做「只保留实施方案」的过滤：方案进度本身是有用的信息（能看出取消分红、还停在预案），
      * 过滤交给查询侧，落库层保持与上游一致。
      */
-    fun syncShareOutBonus(symbol: String): SyncResult =
-        guarded(bonusSyncing, "分红数据同步") {
-            val requestCode = requireCode(symbol)
+    fun syncShareOutBonus(symbol: String): SyncResult {
+        val requestCode = requireCode(symbol)
+        ensureNotFullSyncing(requestCode)
+        return guarded(bonusSyncing, "分红数据同步") {
             val start = System.currentTimeMillis()
 
             val data = akshareClient.getShareOutBonus(requestCode)
@@ -226,6 +238,7 @@ class StockDataSyncService(
 
             save("分红数据", raw.size, rows, shareOutBonusMapper::upsertBatch, start)
         }
+    }
 
     /**
      * 互斥执行：同一任务正在跑时直接 409，不做排队。
@@ -239,6 +252,27 @@ class StockDataSyncService(
             return action()
         } finally {
             flag.set(false)
+        }
+    }
+
+    /**
+     * 全量同步进行中的同 code 单任务调用：不执行，直接返回可读提示。
+     *
+     * 检查放在 [guarded] 之前，有两个原因：
+     * 1. 被拒的调用不该顺手占住全局互斥标记——否则一次注定被拒的请求会让真正想跑的其他
+     *    股票也多等一轮（标记是按任务全局的，不是按 code）。
+     * 2. 提示语要说清「是谁在占着」：这里能确定是「全量同步」，比笼统的「股东户数同步
+     *    正在执行中」有用得多。
+     *
+     * **编排层自己发起的调用要放行**：StockFullSyncService 内部就是依次调这四个方法，
+     * 若不放行，全量同步每次都会三块全 FAILED。放行条件收得很紧——必须是同一个线程、
+     * 同一个 code（见 StockFullSyncGuard.isCurrentThreadOwner），别的 HTTP 线程照样被挡。
+     */
+    private fun ensureNotFullSyncing(code: String) {
+        if (fullSyncGuard.isFullSyncing(code) && !fullSyncGuard.isCurrentThreadOwner(code)) {
+            throw BizException.conflict(
+                "股票 $code 正在执行全量同步，本次单任务同步未执行，请等全量同步结束后再试"
+            )
         }
     }
 

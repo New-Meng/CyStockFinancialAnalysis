@@ -32,4 +32,15 @@
         bourse = VALUES(bourse), bourse_name = VALUES(bourse_name)
     </insert>
 
+    <!--
+      批量同步启动前的守卫：表存在但一行都没有时，跑批会「一次都不执行就 FINISHED」，
+      调用方无法区分「跑完了」和「没数据可跑」。所以先数一下条数。
+
+      用 COUNT(*) 而不是 EXISTS：表规模只有几千行，代价可忽略；
+      COUNT 还能顺便把条数返回给日志，排查时能直接看到全市场有多少只。
+    -->
+    <select id="countAll" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_code_name
+    </select>
+
 </mapper>

@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockBatchCursorMapper">
+
+    <!--
+      项目没有开启 map-underscore-to-camel-case，这里必须靠 resultMap 显式映射，
+      否则 round_started_at / handled_count 会静默映射成 null。
+    -->
+    <resultMap id="CursorResultMap" type="com.example.StocktKtService.mybatis.entity.reptilecall.StockBatchCursorEntity">
+        <id property="id" column="id"/>
+        <result property="roundStartedAt" column="round_started_at"/>
+        <result property="phase" column="phase"/>
+        <result property="lastCode" column="last_code"/>
+        <result property="handledCount" column="handled_count"/>
+        <result property="resumedCount" column="resumed_count"/>
+    </resultMap>
+
+    <select id="selectCursor" resultMap="CursorResultMap">
+        SELECT id, round_started_at, phase, last_code, handled_count, resumed_count
+        FROM stock_sync_batch_cursor
+        WHERE id = 1
+    </select>
+
+    <!--
+      开启/重置一轮。id 固定 1，靠主键冲突走 UPDATE 分支，单条语句原子完成。
+      重置时把 phase / last_code / handled_count / resumed_count 一并归零：
+      这些列描述的只是「当前这一轮的位置」，换了轮次就没有意义了。
+    -->
+    <insert id="resetCursor">
+        INSERT INTO stock_sync_batch_cursor
+            (id, round_started_at, phase, last_code, handled_count, resumed_count)
+        VALUES
+            (1, #{roundStartedAt,jdbcType=TIMESTAMP}, 1, NULL, 0, 0)
+        ON DUPLICATE KEY UPDATE
+            round_started_at = VALUES(round_started_at),
+            phase = 1,
+            last_code = NULL,
+            handled_count = 0,
+            resumed_count = 0
+    </insert>
+
+    <!--
+      续跑计数。刻意不更新 round_started_at：那一列是本轮身份，
+      一旦被刷成「现在」，之前成功的股票会因为 last_success_at < 新时间而重新入选，
+      「接着上次跑」就退化成「从头跑」了。
+    -->
+    <update id="bumpResumed">
+        UPDATE stock_sync_batch_cursor
+        SET resumed_count = resumed_count + 1
+        WHERE id = 1
+    </update>
+
+    <!-- handled_count 在 SQL 侧自增，避免「读-改-写」的竞态和内存状态不同步 -->
+    <update id="updateProgress">
+        UPDATE stock_sync_batch_cursor
+        SET phase = #{phase,jdbcType=TINYINT},
+            last_code = #{lastCode,jdbcType=VARCHAR},
+            handled_count = handled_count + 1
+        WHERE id = 1
+    </update>
+
+    <delete id="deleteCursor">
+        DELETE FROM stock_sync_batch_cursor WHERE id = 1
+    </delete>
+
+</mapper>
