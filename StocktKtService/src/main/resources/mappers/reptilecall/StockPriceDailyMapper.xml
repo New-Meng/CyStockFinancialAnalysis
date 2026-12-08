@@ -5,6 +5,13 @@
 <mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecall.StockPriceDailyMapper">
 
     <!--
+      目前这张表只有写入 + 一个 MAX(trade_date) 水位线查询，没有按区间回查明细，
+      所以不需要 resultMap：selectMaxTradeDate 的返回值是标量。
+      （项目没有开启 map-underscore-to-camel-case，将来加明细查询时必须显式写 resultMap，
+        否则 trade_date / open_price 会静默映射成 null。）
+    -->
+
+    <!--
       幂等键 uk_code_date_adjust = (code, trade_date, adjust)。
       adjust 必须进键：同一交易日在不复权/前复权/后复权下是三套不同价格，
       只用 (code, trade_date) 做键会让三种口径互相覆盖。
@@ -35,5 +42,19 @@
         turnover = VALUES(turnover),
         amount = VALUES(amount)
     </insert>
+
+    <!--
+      增量拉取的水位线：这只股票在当前复权口径下已经落库到哪一天。
+      返回 NULL（无行）表示从没同步过，调用方要按全量区间去拉。
+
+      用 MAX(trade_date) 而不是 ORDER BY ... LIMIT 1：终究要扫描 (code, adjust) 命中的
+      那一段索引，MAX 少了排序/回表，语义也更直白。
+    -->
+    <select id="selectMaxTradeDate" resultType="java.time.LocalDate">
+        SELECT MAX(trade_date)
+        FROM stock_price_daily
+        WHERE code = #{code,jdbcType=VARCHAR}
+          AND adjust = #{adjust,jdbcType=VARCHAR}
+    </select>
 
 </mapper>

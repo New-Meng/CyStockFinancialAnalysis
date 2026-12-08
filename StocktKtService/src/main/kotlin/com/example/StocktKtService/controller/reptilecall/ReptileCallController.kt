@@ -8,6 +8,7 @@ import com.example.StocktKtService.service.reptilecall.ReptileCallService
 import com.example.StocktKtService.service.reptilecall.StockBatchSyncService
 import com.example.StocktKtService.service.reptilecall.StockDataSyncService
 import com.example.StocktKtService.service.reptilecall.StockFullSyncService
+import com.example.StocktKtService.service.reptilecall.StockPriceHistoryService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.Parameter
 import io.swagger.v3.oas.annotations.tags.Tag
@@ -37,7 +38,8 @@ class ReptileCallController(
     private val reptileCallService: ReptileCallService,
     private val stockDataSyncService: StockDataSyncService,
     private val stockFullSyncService: StockFullSyncService,
-    private val stockBatchSyncService: StockBatchSyncService
+    private val stockBatchSyncService: StockBatchSyncService,
+    private val stockPriceHistoryService: StockPriceHistoryService
 ) {
 
     @Operation(
@@ -94,6 +96,52 @@ class ReptileCallController(
         @RequestParam("adjust", required = false, defaultValue = "") adjust: String
     ): SyncResult = stockDataSyncService.syncStockPrice(symbol, startDate, endDate, adjust)
 
+    /**
+     * 获取历史股价（增量落库 stock_price_daily），只返回落库统计。
+     *
+     * 为什么是 POST：它会往 stock_price_daily 增量写数据，有写副作用，不满足 GET 的
+     * 安全/幂等语义——浏览器预取、代理缓存、链接预览都可能误触发一次真实爬虫请求。
+     * 但入参语义与 Python 侧 GET /api/v1/stocks/get-stock-price 一致
+     * （symbol / start_date / end_date / adjust）。
+     *
+     * 增量规则（历史股价不会变，所以已入库的不回填）：
+     * - stock_price_daily 已有该股票数据 → 从最近一次数据的交易日续拉到 endDate；
+     * - 没有数据、用户也没传 startDate → 从 2015-01-01 起拉全量；
+     * - 库里已覆盖到 endDate → 不再调上游，落库统计全为 0。
+     *
+     * 出参就是 SyncResult：saved 是本次更新了多少条；不回明细（单只十年 2500+ 行，
+     * 塞进响应体没必要），要明细直接查 stock_price_daily。
+     */
+    @Operation(
+        summary = "获取历史股价（增量落库）",
+        description = "调用三方 /get-stock-price 拉取日线行情并幂等写入 stock_price_daily，返回落库统计。" +
+            "查询前先看库里这只股票最新交易日：有数据就从最近一次数据续拉到 endDate，" +
+            "没有数据且未传 startDate 时默认从 2015-01-01 起；" +
+            "库里已覆盖到 endDate 时直接跳过上游（saved=0）。" +
+            "历史股价不会变，已入库的部分不重复回填；该股票正在全量同步时返回业务码 409"
+    )
+    @PostMapping("/stock-price-history")
+    fun stockPriceHistory(
+        @Parameter(description = "股票代码，支持 600519 / sh600519 / 600519.SH", required = true, example = "600519")
+        @RequestParam("symbol") symbol: String,
+
+        @Parameter(
+            description = "开始日期，格式 yyyy-MM-dd；不传时按库里最近一次数据，库里没有数据则为 2015-01-01",
+            example = "2015-01-01"
+        )
+        @RequestParam("startDate", required = false)
+        @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+        startDate: LocalDate?,
+
+        @Parameter(description = "结束日期，格式 yyyy-MM-dd；不传为今天", example = "2026-12-08")
+        @RequestParam("endDate", required = false)
+        @DateTimeFormat(iso = DateTimeFormat.ISO.DATE)
+        endDate: LocalDate?,
+
+        @Parameter(description = "复权方式：不传=不复权，qfq=前复权，hfq=后复权", example = "")
+        @RequestParam("adjust", required = false, defaultValue = "") adjust: String
+    ): SyncResult = stockPriceHistoryService.fetchHistory(symbol, startDate, endDate, adjust)
+
     @Operation(
         summary = "同步关键指标（按报告期）",
         description = "调用三方 /stock-data-single 拉取该股票的关键指标长表，" +
@@ -119,9 +167,9 @@ class ReptileCallController(
     ): SyncResult = stockDataSyncService.syncShareOutBonus(symbol)
 
     /**
-     * 单只股票全量同步：股东户数 + 历史分红 + 关键指标，串行跑一遍。
+     * 单只股票全量同步：股东户数 + 历史分红 + 关键指标 + 日线行情，串行跑一遍。
      *
-     * 同步阻塞执行。之所以不做成异步任务：三块加起来约 10~30 秒，
+     * 同步阻塞执行。之所以不做成异步任务：各块加起来约 15~40 秒（日线首轮补历史更多），
      * 同步返回能让调用方一次拿到完整结果，不需要再引入任务查询与轮询。
      * 但请确认网关/客户端超时大于这个量级 —— 一旦被掐断，响应体不可信，
      * 要以 /sync-task-status 查到的账本状态为准。
@@ -131,7 +179,8 @@ class ReptileCallController(
      */
     @Operation(
         summary = "单只股票全量同步",
-        description = "按任务清单依次同步股东户数、历史分红、关键指标并落库。" +
+        description = "按任务清单依次同步股东户数、历史分红、关键指标、日线行情并落库。" +
+            "日线走增量：库里已有就从最近一次交易日续拉，没有就从 2015-01-01 起拉，已覆盖到今天则不打上游。" +
             "各块独立成败，返回逐块明细；失败的块可调对应单接口补数。" +
             "执行过程逐块写入 stock_sync_task 账本，可用 /sync-task-status 查看"
     )
@@ -177,7 +226,7 @@ class ReptileCallController(
     @Operation(
         summary = "启动批量同步（全量 + 失败重试，支持续跑）",
         description = "按 stock_sync_task.last_success_at 水位线取出「本轮开始前未成功过」的全部股票（不设条数上限），" +
-            "逐只执行全量同步（股东户数/历史分红/关键指标），每只之间等待「传入秒数 + 随机 2~5 秒」。" +
+            "逐只执行全量同步（股东户数/历史分红/关键指标/日线行情），每只之间等待「传入秒数 + 随机 2~5 秒」。" +
             "第一阶段跑完后，从账本里捞出本轮 FAILED / RUNNING 的股票再补跑一轮，" +
             "第二轮间隔 = 传入秒数 + 10 秒（同样叠加 2~5 秒抖动）；第二轮跑完不论是否还有失败都结束。" +
             "本轮起点落在 stock_sync_batch_cursor 里：中途暂停或进程重启后再调本接口会接着跑，" +

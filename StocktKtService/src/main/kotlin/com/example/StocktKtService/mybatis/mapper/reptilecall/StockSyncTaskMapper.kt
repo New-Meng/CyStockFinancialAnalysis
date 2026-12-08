@@ -30,7 +30,7 @@ interface StockSyncTaskMapper {
     fun selectByCode(@Param("code") code: String): List<StockSyncTaskEntity>
 
     /**
-     * 标记「该股票的数据是这一刻的」—— 只在一次全量同步三块全部成功时调用。
+     * 标记「该股票的数据是这一刻的」—— 只在一次全量同步全部块都成功时调用。
      *
      * 不由 upsert 顺带完成的原因：upsert 在写 RUNNING 时也要跑，
      * 若让它带 last_success_at，每次开始同步都会把上次的成功时间清空，
@@ -82,7 +82,7 @@ interface StockSyncTaskMapper {
      * 而失败的那块不一定是 SHAREHOLDER_TOTAL。加上 task_type 过滤会漏掉
      * 「股东户数成功、关键指标失败」这类情况。
      *
-     * 不加 last_success_at 条件也能保证不重复：三块全成功的股票，
+     * 不加 last_success_at 条件也能保证不重复：全部块都成功的股票，
      * 所有行都是 SUCCESS，不会被这里选中。
      *
      * @param since 本轮开始时间，用于排除往轮的历史失败

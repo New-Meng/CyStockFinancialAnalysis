@@ -66,9 +66,11 @@ CREATE TABLE IF NOT EXISTS `stock_shareholder_total`
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='股东户数明细';
 
 
--- 日线行情：三方 GET /api/v1/stocks/get-stock-price
+-- 日线行情：三方 GET /api/v1/stocks/get-stock-price（增量落库见 StockPriceHistoryService）
 -- 幂等键必须带 adjust：同一交易日在不复权/前复权/后复权下是三套价格，
 -- 只用 (code, trade_date) 会让三种口径互相覆盖，历史序列直接算错
+-- 只留唯一索引，不另建 KEY idx_code_date (code, trade_date)：那两列是唯一索引的最左前缀，
+-- 按 code / code+日期区间 的查询直接走 uk 即可，重复一份只会多一次写放大和几百 MB 空间
 CREATE TABLE IF NOT EXISTS `stock_price_daily`
 (
     `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
@@ -85,8 +87,7 @@ CREATE TABLE IF NOT EXISTS `stock_price_daily`
     `created_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `updated_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
-    UNIQUE KEY `uk_code_date_adjust` (`code`, `trade_date`, `adjust`),
-    KEY `idx_code_date` (`code`, `trade_date`)
+    UNIQUE KEY `uk_code_date_adjust` (`code`, `trade_date`, `adjust`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='日线行情';
 
@@ -152,7 +153,7 @@ CREATE TABLE IF NOT EXISTS `stock_share_out_bonus`
 -- 只是覆盖状态，不会像日志表那样攒出一堆重复行。
 --
 -- 这张表的定位是「执行账本」，不是「调度队列」：
---   现状 —— 同步接口串行调三个爬虫，可能被网关超时掐断，此时接口返回值不可信，
+--   现状 —— 同步接口串行调几个爬虫，可能被网关超时掐断，此时接口返回值不可信，
 --           账本是唯一可信的事实来源；失败由调用方看 status=FAILED 后调对应单接口补数。
 --   将来 —— 加 next_retry_at + 定时扫描即可原地升级成补偿队列，表结构不用改。
 --
@@ -162,7 +163,7 @@ CREATE TABLE IF NOT EXISTS `stock_share_out_bonus`
 --
 -- finished_at 与 last_success_at 是两个不同的问题，不要混用：
 --   finished_at     —— 「最近一次执行是什么时候」，任何终态（SUCCESS/FAILED）都写，属于审计信息；
---   last_success_at —— 「数据是什么时候的」，只在一次全量同步「三块全部成功」时写，失败不覆盖。
+--   last_success_at —— 「数据是什么时候的」，只在一次全量同步「全部块都成功」时写，失败不覆盖。
 -- 轮转调度（谁最该被重跑）必须按 last_success_at 排序。若按 finished_at 排，
 -- 一只刚失败的股票看起来和刚成功的一样「新」，会被排到队尾，低频调度下等于长期失更。
 -- 注意：last_success_at 刻意不参与 upsert —— 写 RUNNING 时若顺手带上它，
@@ -171,7 +172,7 @@ CREATE TABLE IF NOT EXISTS `stock_sync_task`
 (
     `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
     `code`            VARCHAR(16)     NOT NULL COMMENT '股票代码，6 位数字',
-    `task_type`       VARCHAR(32)     NOT NULL COMMENT '任务类型：SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / FINANCIAL_INDICATOR',
+    `task_type`       VARCHAR(32)     NOT NULL COMMENT '任务类型：SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / FINANCIAL_INDICATOR / PRICE_DAILY',
     `status`          VARCHAR(16)     NOT NULL COMMENT '执行状态：RUNNING / SUCCESS / FAILED',
     `saved`           INT             NOT NULL DEFAULT 0 COMMENT '本次落库条数',
     `skipped`         INT             NOT NULL DEFAULT 0 COMMENT '因缺主键被跳过的条数',
@@ -181,7 +182,7 @@ CREATE TABLE IF NOT EXISTS `stock_sync_task`
     `attempt_count`   INT             NOT NULL DEFAULT 1 COMMENT '累计执行次数（含手动重试）',
     `started_at`      DATETIME                 DEFAULT NULL COMMENT '本次开始时间',
     `finished_at`     DATETIME                 DEFAULT NULL COMMENT '本次结束时间，RUNNING 时为空',
-    `last_success_at` DATETIME                 DEFAULT NULL COMMENT '最近一次三块全部成功的时间；失败不覆盖，从没成功过为 NULL。轮转排序依据',
+    `last_success_at` DATETIME                 DEFAULT NULL COMMENT '最近一次全部任务都成功的时间；失败不覆盖，从没成功过为 NULL。轮转排序依据',
     `created_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `updated_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),

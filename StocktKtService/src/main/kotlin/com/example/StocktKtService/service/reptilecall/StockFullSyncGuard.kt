@@ -13,9 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
  *
  * 两件事：
  * 1. **准入**：同一只股票的全量同步不并发（tryAcquire 失败即 409）。
- * 2. **区分内层调用**：全量同步内部会调 StockDataSyncService 的四个单任务方法，
- *    那些方法看到「本 code 正在全量同步」会拒绝执行——必须让编排层自己发起的调用放行，
- *    否则全量同步每次都三块全 FAILED。用 ThreadLocal 记住「本线程正代谁跑」，
+ * 2. **区分内层调用**：全量同步内部会调 StockDataSyncService / StockPriceHistoryService
+ *    的单任务方法，那些方法看到「本 code 正在全量同步」会拒绝执行——必须让编排层
+ *    自己发起的调用放行，否则全量同步每次都各块全 FAILED。用 ThreadLocal 记住「本线程正代谁跑」，
  *    只有同一个线程、同一个 code 才放行，多个 HTTP 线程依然会被挡住。
  *
  * 单实例有效。多实例部署要换成 Redis 分布式锁（与下游那几个 AtomicBoolean 是同一个遗留问题）。

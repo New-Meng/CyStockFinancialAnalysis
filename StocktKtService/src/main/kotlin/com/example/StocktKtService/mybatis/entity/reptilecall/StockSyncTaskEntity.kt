@@ -49,7 +49,7 @@ data class StockSyncTaskEntity(
     var finishedAt: LocalDateTime? = null,
 
     /**
-     * 最近一次「三块全部成功」的时间；从没成功过为 null。
+     * 最近一次「全部块都成功」的时间；从没成功过为 null。
      *
      * 与 finishedAt 是两个不同的问题：finishedAt 是「最近一次执行是什么时候」（审计），
      * lastSuccessAt 是「数据是什么时候的」（新鲜度）。轮转调度按后者排序。

@@ -15,18 +15,19 @@ import java.time.format.DateTimeFormatter
 import java.util.regex.Pattern
 
 /**
- * 单只股票的全量同步编排：把「股东户数 / 历史分红 / 关键指标」串起来跑一遍。
+ * 单只股票的全量同步编排：把「股东户数 / 历史分红 / 关键指标 / 日线行情」串起来跑一遍。
  *
  * 四个刻意的设计：
  *
  * 1. **只编排，不实现**。本类不碰 mapper（除了账本）、不碰 akshareClient，
- *    脏活全在 StockDataSyncService 里。将来这三个方法换成异步/并发，这里不用改。
+ *    脏活全在 StockDataSyncService / StockPriceHistoryService 里。
+ *    将来这些方法换成异步/并发，这里不用改。
  *
- * 2. **部分成功是正常结果，不是异常**。每块单独 try/catch，一块失败不影响另外两块，
+ * 2. **部分成功是正常结果，不是异常**。每块单独 try/catch，一块失败不影响其他块，
  *    失败原因进 items 返回给调用方。整只股票不因为一块失败就 500
  *    （那会让调用方误以为「什么都没做」）。失败的那块调对应单接口补数即可。
  *
- * 3. **没有数据库事务，也不需要**。三块写三张不相关的表，各自按唯一键幂等 upsert；
+ * 3. **没有数据库事务，也不需要**。各块写互不相关的表，各自按唯一键幂等 upsert；
  *    方法体里有读超时 20s 的 HTTP 调用，包事务等于占住一个 Hikari 连接十几秒
  *    （池子只有 10 个），这是明确的反模式。回滚在这里也没有业务意义：
  *    部分新数据比全部旧数据更有价值，且幂等可重跑。
@@ -36,12 +37,13 @@ import java.util.regex.Pattern
  *    调用方看到 504 却不知道数据到底写没写进去。
  *
  * 扩展方式（显式列表）：新增一块任务 = ①在 StockSyncTaskType 加枚举；
- * ②在 StockDataSyncService 加一个 `(String) -> SyncResult` 的方法；
+ * ②有一个 `(String) -> SyncResult` 的方法（签名不一致就包一层 lambda）；
  * ③在下面的 taskSpecs 里加一行。Controller 和返回结构都不用动。
  */
 @Service
 class StockFullSyncService(
     private val stockDataSyncService: StockDataSyncService,
+    private val stockPriceHistoryService: StockPriceHistoryService,
     private val stockSyncTaskMapper: StockSyncTaskMapper,
     private val dbTableProbeService: DbTableProbeService,
     private val fullSyncGuard: StockFullSyncGuard
@@ -53,12 +55,19 @@ class StockFullSyncService(
      * 任务清单：显式声明，一眼看全「全量同步到底做了哪几件事」。
      *
      * 顺序有意义 —— 按上游耗时从短到长排，股东户数/分红只有几十行，
-     * 关键指标约 1200 行。前面的先出结果，日志里能更早看到进展。
+     * 关键指标约 1200 行，日线行情约 2800 行。前面的先出结果，日志里能更早看到进展。
      */
     private val taskSpecs: List<TaskSpec> = listOf(
         TaskSpec(StockSyncTaskType.SHAREHOLDER_TOTAL, stockDataSyncService::syncShareholderTotal),
         TaskSpec(StockSyncTaskType.SHARE_OUT_BONUS, stockDataSyncService::syncShareOutBonus),
-        TaskSpec(StockSyncTaskType.FINANCIAL_INDICATOR, stockDataSyncService::syncStockIndicator)
+        TaskSpec(StockSyncTaskType.FINANCIAL_INDICATOR, stockDataSyncService::syncStockIndicator),
+        // 日线：fetchHistory 是 4 入参（symbol/startDate/endDate/adjust），
+        // TaskSpec 只给 code，所以在这里固定成「日期由库内水位线决定、不复权」这一种最常用口径。
+        // 该方法自带的增量语义正好是我们要的：库里没有就从 2015-01-01 拉，有就从最近一次续拉，
+        // 已覆盖到今天就一个上游请求都不发（第二轮起几乎零成本）。
+        TaskSpec(StockSyncTaskType.PRICE_DAILY) { code ->
+            stockPriceHistoryService.fetchHistory(code, null, null, "")
+        }
     )
 
     /**
@@ -81,13 +90,13 @@ class StockFullSyncService(
     /**
      * 单只股票全量同步。
      *
-     * **同步阻塞执行**：三块串行跑完才返回，调用方拿到的 items 就是最终结果。
-     * 代价是总耗时等于三块之和（万级数据的股票约 10~30 秒），
+     * **同步阻塞执行**：各块串行跑完才返回，调用方拿到的 items 就是最终结果。
+     * 代价是总耗时等于各块之和（万级数据的股票约 15~40 秒，其中日线首轮补历史要多 2~5 秒），
      * 调用方需确认网关/客户端超时大于这个量级；一旦被掐断，
      * 请以 stock_sync_task 表里的状态为准，不要相信响应体。
      */
     fun syncAll(symbol: String): AsyncSigleStockFullDataResult {
-        // 编排层先校验一次：代码非法时不必让三块任务各失败一次、往账本里塞三行脏记录
+        // 编排层先校验一次：代码非法时不必让各块任务各失败一次、往账本里塞一堆脏记录
         val code = requireCode(symbol)
 
         if (!fullSyncGuard.tryAcquire(code)) {
@@ -99,14 +108,14 @@ class StockFullSyncService(
 
             // 整段任务清单都跑在「本线程代 code 跑全量同步」的上下文里：
             // 下游单任务接口据此放行（否则它们会看到「本 code 正在全量同步」而 409，
-            // 导致全量同步每次都三块全 FAILED）。
+            // 导致全量同步每次都各块全 FAILED）。
             val items = fullSyncGuard.runAsOwner(code) {
                 taskSpecs.map { runTask(code, it, ledgerReady) }
             }
 
             val successTasks = items.count { it.ok }
 
-            // 三块全部成功，才把「这只股票的数据是此刻的」记下来。
+            // 各块全部成功，才把「这只股票的数据是此刻的」记下来。
             // 若按块更新，会出现「股东户数一直成功、分红一直失败，但排序值永远是新的」——
             // 那只股票的分红就永远等不到重跑，低频调度下等于长期失更。
             if (ledgerReady && successTasks == items.size) {
@@ -172,7 +181,7 @@ class StockFullSyncService(
      *
      * 注意这里会吞掉子服务抛出的 409（该块正被另一个请求占用）：
      * 在全量同步的语义下那是「本块这次没跑成」，不是「整个请求非法」，
-     * 记成 FAILED 让调用方稍后补一次即可，不该让另外两块白跑。
+     * 记成 FAILED 让调用方稍后补一次即可，不该让其他块白跑。
      */
     private fun runTask(code: String, spec: TaskSpec, ledgerReady: Boolean): AsyncSigleStockFullDataSubResult {
         val startedAt = LocalDateTime.now()
@@ -302,8 +311,8 @@ class StockFullSyncService(
     /**
      * 入参代码归一化，与 StockDataSyncService.requireCode 同一口径（只取 6 位数字）。
      *
-     * 这里再校验一次不是冗余：编排层先挡住非法代码，可以避免三块任务各打一次上游、
-     * 往账本里塞三行一模一样的 FAILED。
+     * 这里再校验一次不是冗余：编排层先挡住非法代码，可以避免各块任务各打一次上游、
+     * 往账本里塞多行一模一样的 FAILED。
      */
     private fun requireCode(symbol: String): String =
         CODE_PATTERN.matcher(symbol).let { matcher ->

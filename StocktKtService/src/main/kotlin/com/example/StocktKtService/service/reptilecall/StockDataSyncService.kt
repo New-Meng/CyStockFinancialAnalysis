@@ -20,7 +20,6 @@ import java.math.BigDecimal
 import java.time.LocalDate
 import java.time.format.DateTimeFormatter
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.regex.Pattern
 
 /**
  * 四个「三方取数 → 整形 → 落库」的同步任务。
@@ -118,14 +117,10 @@ class StockDataSyncService(
         val code = requireCode(symbol)
         ensureNotFullSyncing(code)
         return guarded(priceSyncing, "股价同步") {
-            val normalizedAdjust = adjust.trim().lowercase()
-            if (normalizedAdjust !in ADJUST_VALUES) {
-                throw BizException.badRequest("复权方式只支持不传、qfq（前复权）、hfq（后复权）")
-            }
+            // 复权白名单与日期区间都走 StockRequestValidator，和 /stock-price-history 保持同一套口径
+            val normalizedAdjust = StockRequestValidator.requireAdjust(adjust)
             // 本地先挡一次，省掉一次必然失败的上游调用；三方也有同一层校验，属于双保险
-            if (startDate != null && endDate != null && startDate.isAfter(endDate)) {
-                throw BizException.badRequest("开始日期不能晚于结束日期")
-            }
+            StockRequestValidator.requireRange(startDate, endDate)
 
             val start = System.currentTimeMillis()
             val data = akshareClient.getStockPrice(
@@ -264,8 +259,8 @@ class StockDataSyncService(
      * 2. 提示语要说清「是谁在占着」：这里能确定是「全量同步」，比笼统的「股东户数同步
      *    正在执行中」有用得多。
      *
-     * **编排层自己发起的调用要放行**：StockFullSyncService 内部就是依次调这四个方法，
-     * 若不放行，全量同步每次都会三块全 FAILED。放行条件收得很紧——必须是同一个线程、
+     * **编排层自己发起的调用要放行**：StockFullSyncService 内部就是依次调这几个方法，
+     * 若不放行，全量同步每次都会各块全 FAILED。放行条件收得很紧——必须是同一个线程、
      * 同一个 code（见 StockFullSyncGuard.isCurrentThreadOwner），别的 HTTP 线程照样被挡。
      */
     private fun ensureNotFullSyncing(code: String) {
@@ -326,25 +321,15 @@ class StockDataSyncService(
     /**
      * 入参代码归一化。
      *
-     * 只做「取出 6 位数字」这一件事，和 Python 侧 normalize_symbol 的口径一致：
-     * 600519 / sh600519 / 600519.SH 都能过，明显不是股票代码的直接 400，
-     * 不把明显非法的请求打到上游去（一次上游调用等于一次真实爬虫请求，成本不低）。
+     * 实现搬到 [StockRequestValidator]：日线有「同步」和「增量查询」两条链路，
+     * 校验口径必须共用一份，否则某天改了正则就会出现一条链路能过、另一条报错。
      */
-    private fun requireCode(symbol: String): String =
-        CODE_PATTERN.matcher(symbol).let { matcher ->
-            if (matcher.find()) matcher.group() else
-                throw BizException.badRequest("股票代码格式不正确，请传入 6 位数字代码，例如 600519")
-        }
+    private fun requireCode(symbol: String): String = StockRequestValidator.requireCode(symbol)
 
     private companion object {
         /** 单批写入条数，配合 JDBC 的 rewriteBatchedStatements=true 生效 */
         const val UPSERT_BATCH_SIZE = 500
 
-        /** 三方支持的三档复权；空字符串表示不复权 */
-        val ADJUST_VALUES = setOf("", "qfq", "hfq")
-
         val ISO_DATE: DateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE
-
-        val CODE_PATTERN: Pattern = Pattern.compile("\\d{6}")
     }
 }

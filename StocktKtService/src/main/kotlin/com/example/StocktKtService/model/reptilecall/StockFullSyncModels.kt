@@ -19,20 +19,30 @@ enum class StockSyncTaskType(val label: String) {
     SHARE_OUT_BONUS("历史分红"),
 
     @Schema(description = "关键指标")
-    FINANCIAL_INDICATOR("关键指标")
+    FINANCIAL_INDICATOR("关键指标"),
+
+    /**
+     * 日线行情（stock_price_daily）。
+     *
+     * 排最后是因为它最贵：首轮要补 2015 年至今约 2800 行（分 7 批 upsert），
+     * 之后靠「库里已覆盖到 endDate 就跳过上游」几乎零成本，只多一条 MAX(trade_date) 查询。
+     * 口径固定为不复权（adjust=''）：前/后复权是算收益率的衍生视图，需要时单独调接口补。
+     */
+    @Schema(description = "日线行情")
+    PRICE_DAILY("日线行情")
 }
 
 /**
  * 单只股票全量同步结果（POST /api/v1/reptile/sync-stock-full 的响应体）。
  *
  * 刻意做成「聚合 + 明细」而不是直接抛异常：
- * 三块任务写三张互不相关的表，一块失败不影响另外两块的成果。
+ * 各块任务写互不相关的表，一块失败不影响其他块的成果。
  * 如果整只股票因为一块失败就返回 500，调用方会以为「什么都没做」，
- * 实际上是「两块已更新、一块待补」，这属于信息误导。
+ * 实际上是「几块已更新、一块待补」，这属于信息误导。
  *
- * success 只在三块全部成功时为 true；失败的那块通过 items 里的 errorMsg 定位，
+ * success 只在全部块都成功时为 true；失败的那块通过 items 里的 errorMsg 定位，
  * 之后调对应的单接口（/sync-shareholder-total、/sync-share-out-bonus、
- * /sync-stock-indicator）补数即可，不需要再跑一次全量。
+ * /sync-stock-indicator、/stock-price-history）补数即可，不需要再跑一次全量。
  */
 @Schema(description = "单只股票全量同步结果")
 data class AsyncSigleStockFullDataResult(
@@ -136,7 +146,7 @@ data class StockSyncTaskStatusResult(
     val finishedAt: String? = null,
 
     @get:Schema(
-        description = "最近一次三块全部成功的时间；从没成功过为 null。这是「数据新鲜度」，" +
+        description = "最近一次全部块都成功的时间；从没成功过为 null。这是「数据新鲜度」，" +
             "轮转调度按它排队，不要和 finishedAt（最近一次尝试）混用",
         example = "2026-12-07 10:30:12"
     )

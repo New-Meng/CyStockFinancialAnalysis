@@ -63,7 +63,7 @@ data class StockPhaseSummary(
     @get:Schema(description = "本阶段已处理数量（含成功、失败、跳过）", example = "5659")
     val done: Int,
 
-    @get:Schema(description = "三块全部成功的数量", example = "5600")
+    @get:Schema(description = "全部块都成功的数量", example = "5600")
     val ok: Int,
 
     @get:Schema(description = "有块失败的数量", example = "52")
@@ -121,7 +121,7 @@ data class StockBatchRunSnapshot(
     @get:Schema(description = "当前阶段已处理数量（含成功、失败、跳过）", example = "317")
     val done: Int = 0,
 
-    @get:Schema(description = "当前阶段成功数量（三块全部成功才算）", example = "310")
+    @get:Schema(description = "当前阶段成功数量（全部块都成功才算）", example = "310")
     val ok: Int = 0,
 
     @get:Schema(description = "当前阶段失败数量", example = "7")

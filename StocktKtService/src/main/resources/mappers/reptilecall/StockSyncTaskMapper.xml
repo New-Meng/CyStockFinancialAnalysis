@@ -65,6 +65,7 @@
     <!--
       按 task_type 排序而不是 created_at：任务类型是固定枚举，
       字典序恰好是稳定的，排查时每次看到的顺序一致，肉眼比对更省力。
+      注意这是按名称字典序，不是执行顺序（加一块新任务后顺序会变，但不影响正确性）。
     -->
     <select id="selectByCode" resultMap="SyncTaskResultMap">
         SELECT id, code, task_type, status, saved, skipped, batches, cost_ms,
@@ -75,7 +76,7 @@
     </select>
 
     <!--
-      只更新该股票的全部任务行：三块都成功时，这只股票整体数据都是「此刻」的了。
+      只更新该股票的全部任务行：所有块都成功时，这只股票整体数据都是「此刻」的了。
       调用方保证只在 allSuccess 时调用，所以这里不需要再判 status。
     -->
     <update id="updateLastSuccessAt">
@@ -124,7 +125,7 @@
       不加 task_type 过滤是有意的：任一块失败就要整只重跑，
       而失败的那块未必是 SHAREHOLDER_TOTAL。
 
-      三块全成功的股票所有行都是 SUCCESS，自然被排除，不需要额外判 last_success_at。
+      全部块都成功的股票所有行都是 SUCCESS，自然被排除，不需要额外判 last_success_at。
     -->
     <select id="selectRetryCodesSince" resultType="java.lang.String">
         SELECT DISTINCT code
