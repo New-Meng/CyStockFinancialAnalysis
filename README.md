@@ -57,29 +57,47 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 
 ## StocktKtService：业务服务
 
-当前做两件事：**把 AKShareService 的股票名单同步到本地库**，以及**按股票代码把股东户数、
-日线行情、关键指标、历史分红拉回来落库**，全部按业务主键幂等写入。
-上游每次返回的是全量快照，所以「增量」靠 `INSERT ... ON DUPLICATE KEY UPDATE` 实现——
-code 不存在则新增，已存在则只更新名称/类型/交易所，本次没返回的旧代码保持不动。
-同一份数据重复同步不会产生重复行。
+做三件事：**把股票名单同步到本地库**、**按股票代码把四类数据拉回来落库**、
+**编排单只全量与全市场批量同步并记账**。所有落库都按业务主键幂等写入。
+
+上游每次返回全量快照，所以「增量」靠 `INSERT ... ON DUPLICATE KEY UPDATE`：code 不存在则新增，
+已存在则更新，本次没返回的旧行保持不动，重复同步不产生重复行。
+日线额外做了一层增量——库里已覆盖到结束日期就不调上游，没数据则从 2015-01-01 起拉。
 
 ### 接口一览
 
+统一前缀 `/api/v1/reptile`，完整参数说明见 Swagger。
+
+**单块接口**（指定一块数据拉一次）
+
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/v1/sys/kt/health` | 健康检查 |
-| POST | `/api/v1/reptile/sync-stock-list` | 全量同步股票代码名称映射，返回条数 / 批次数 / 耗时 |
-| POST | `/api/v1/reptile/sync-shareholder-total?symbol=600519` | 同步股东户数 → `stock_shareholder_total` |
-| POST | `/api/v1/reptile/sync-stock-price?symbol=600519&startDate=2025-01-01&endDate=2025-12-31&adjust=` | 同步区间日线行情 → `stock_price_daily` |
-| POST | `/api/v1/reptile/sync-stock-indicator?symbol=600519` | 同步关键指标长表 → `stock_financial_indicator` |
-| POST | `/api/v1/reptile/sync-share-out-bonus?symbol=600519` | 同步历史分红 → `stock_share_out_bonus` |
-| GET | `/api/v1/reptile/single-stock` | 单只股票主营信息（**仍是 mock**，固定返回 `true`） |
+| POST | `/sync-stock-list` | 全量同步股票代码名称 → `stock_code_name` |
+| POST | `/sync-shareholder-total?symbol=600519` | 股东户数 → `stock_shareholder_total` |
+| POST | `/sync-share-out-bonus?symbol=600519` | 历史分红 → `stock_share_out_bonus` |
+| POST | `/sync-stock-indicator?symbol=600519` | 关键指标长表 → `stock_financial_indicator` |
+| POST | `/sync-stock-price?symbol=600519&startDate=&endDate=&adjust=` | 按指定区间同步日线（给什么拉什么） |
+| POST | `/stock-price-history?symbol=600519&startDate=&endDate=&adjust=` | 日线**增量**落库：有数据从最近交易日续拉，无数据默认 2015-01-01，已覆盖则不打上游；只返回落库统计 |
+
+**编排接口**（自动串多块 + 记账 + 批量）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/sync-stock-full?symbol=600519` | 单只全量：股东户数 → 分红 → 关键指标 → 日线，串行跑完返回逐块明细 |
+| GET | `/sync-task-status?symbol=600519` | 查该股票分块账本（状态 / 条数 / 失败原因 / 累计次数） |
+| POST | `/sync-batch/start?intervalSeconds=3` | 全市场批量：第一阶段全量 + 第二阶段补本轮失败，支持断点续跑，立即返回不阻塞；`restart=true` 强制丢弃游标从头开始 |
+| GET | `/sync-batch/status` | 批次进度（阶段、计划/已处理/成功/失败/跳过、预计耗时） |
+| POST | `/sync-batch/pause` | 暂停（当前这只跑完就停，游标保留，再 start 接着跑） |
+
+另有两个辅助接口：`GET /api/v1/sys/kt/health` 健康检查、`GET /single-stock` 主营信息（**仍是 mock**）。
 
 统一响应结构由 `GlobalResponseAdvice` 自动包装成 `ApiResult`，Controller 只返回业务对象：
 
 ```json
 { "code": 200, "success": true, "message": "OK", "data": { ... } }
 ```
+
+HTTP 状态码恒为 200，成功与否看 `code`（冲突 409、参数 400、上游异常 502）。
 
 Swagger UI：http://localhost:8099/swagger-ui.html
 
@@ -89,7 +107,7 @@ Swagger UI：http://localhost:8099/swagger-ui.html
 
 ```
 controller/reptilecall   ← 路由，只做参数接收
-service/reptilecall      ← 编排：调上游 → 整形 → 分批落库
+service/reptilecall      ← 编排：调上游 → 整形 → 分批落库 / 全量 & 批量调度
 client/                  ← 调 AKShareService 的 HTTP 客户端
 model/reptilecall        ← 三方报文模型 + 对外的请求/响应 DTO
 mybatis/entity           ← 表实体
@@ -105,26 +123,55 @@ common/                  ← 统一响应、全局异常、错误码、连接池
   现在是「先调上游拿全量 → 再分批写库」，每批 500 条，单条 multi-values INSERT 本身原子。
 - **错误码区分责任方**：上游挂了返回 `502 UPSTREAM_ERROR`，不与自己内部异常的 `500` 混淆；
   三方返回的原始 msg 只进日志，不拼进对外 message。
-- **单机互斥**：同步是重操作，用 `AtomicBoolean` 防止重复触发；多实例部署时需换分布式锁。
+- **有写副作用的接口用 POST**：同步接口都会改库，不用 GET，避免预取/缓存误触发真实爬虫。
+- **账本是唯一可信来源**：全量同步可能被网关超时掐断，此时响应体不可信，
+  以 `stock_sync_task` 的状态为准（`RUNNING` 表示被中断、结果不可信）。
+- **单机互斥**：同步是重操作，用内存标记防重复触发；多实例部署时需换分布式锁。
 
 ### 本地启动
 
 前置：MySQL 8.0 与 AKShareService（8000）都已就绪。
 
 ```bash
+# 1. 建库建表（脚本幂等，可整份重灌）
+mysql -h127.0.0.1 -P3308 -uroot -p stock < StocktKtService/建表sql/stock.sql
+
+# 2. 启动业务服务（默认 8099）
 cd StocktKtService
 mvn spring-boot:run
 ```
 
-数据库连接在 `src/main/resources/application.properties` 中配置（默认 `localhost:3308/stock`），
-建表脚本见 [StocktKtService/建表sql/stock.sql](./StocktKtService/建表sql/stock.sql)。
-`stock_code_name` 表上的 `uk_code` 唯一索引是幂等落库的前提，不能省。
+数据库连接与上游地址在 `src/main/resources/application.properties` 配置
+（默认 `localhost:3308/stock`、`http://127.0.0.1:8000`），建表脚本见
+[StocktKtService/建表sql/stock.sql](./StocktKtService/建表sql/stock.sql)。
 
-四张数据表同理，各自的唯一索引就是幂等键：
+每张表的唯一索引就是幂等键，不能省：
 
 | 表 | 幂等键 | 说明 |
 | --- | --- | --- |
+| `stock_code_name` | `code` | 股票代码名称映射，批量同步的候选全集 |
 | `stock_shareholder_total` | `(code, end_date)` | 股东户数，一个统计截止日一条 |
 | `stock_price_daily` | `(code, trade_date, adjust)` | 日线行情；`adjust` 必须进键，否则前复权/不复权互相覆盖 |
 | `stock_financial_indicator` | `(code, report_date, metric_name)` | 关键指标长表（报告期 × 指标），透视宽表在查询侧做 |
 | `stock_share_out_bonus` | `(code, report_period)` | 历史分红；`report_period` 是文本，三方混格式 |
+| `stock_sync_task` | `(code, task_type)` | 执行账本：每只股票每块任务一行，只覆盖不累积 |
+| `stock_sync_batch_cursor` | `id`（固定 1，最多一行） | 批量同步游标：有行 = 有未完成的本轮 |
+
+### 操作同步步骤
+
+1. **建表 + 启动两个服务**：灌 `stock.sql`，先起 AKShareService（访问 `/docs` 确认健康），再起 StocktKtService。
+2. **同步股票列表**：`POST /api/v1/reptile/sync-stock-list`。这是批量同步的候选全集，必须先跑；
+   表为空时 `/sync-batch/start` 直接返回 `code=503`。
+3. **单只试跑**：`POST /api/v1/reptile/sync-stock-full?symbol=600519`，看 `data.items` 四块的
+   `ok / saved / costMs`。首次最慢（日线要补 2015 年至今约 2800 行），之后走增量只需几百毫秒。
+4. **失败定损**：`GET /api/v1/reptile/sync-task-status?symbol=600519` 看哪块 `FAILED`，
+   只调对应单块接口补数即可，不用整只重来。
+5. **全市场批量**：`POST /api/v1/reptile/sync-batch/start?intervalSeconds=3`。
+   第一阶段跑全量，第二阶段从账本捞出本轮失败/中断的股票再补一轮，跑完即结束（不无限重试）。
+6. **跟进度 / 暂停**：`GET /api/v1/reptile/sync-batch/status` 轮询；
+   `POST /api/v1/reptile/sync-batch/pause` 在下一只开始前停下。游标留在库里，
+   再调 `start` 会接着跑，不会从头扫。
+
+口径提醒：全量同步里的日线固定跑**不复权**（`adjust=''`），前/后复权需要时用
+`/stock-price-history?adjust=qfq|hfq` 单独补；四块里任一块失败，这只股票不算成功
+（`last_success_at` 不更新），下一轮批量还会被选上。
