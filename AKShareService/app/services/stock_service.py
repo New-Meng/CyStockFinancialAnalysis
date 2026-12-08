@@ -9,6 +9,7 @@ import pandas as pd
 
 from app.providers.akshare.client import AKShareClient, AKShareClientError
 from app.schemas.stock import (
+    StockFinancialReportsData,
     StockPriceData,
     StockQuoteData,
     StockQuoteMeta,
@@ -193,3 +194,22 @@ class StockService:
             self._to_records(df), SHAREHOLDER_TOTAL_COLUMN_MAP
         )
         return StockShareholderTotalData(symbol=code, items=records, total=len(df))
+
+    # 获取指定公司的三大财务报表（资产负债表 / 利润表 / 现金流量表）
+    def get_financial_reports(
+        self, symbol: str, indicator: str = DEFAULT_INDICATOR
+    ) -> StockFinancialReportsData:
+        code = normalize_symbol(symbol)
+
+        try:
+            reports = self._client.fetch_financial_reports(code, indicator=indicator)
+        except AKShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        # 三张表结构一致，统一做空值处理；列名映射与数据清洗放在消费端（Kotlin 服务）完成
+        return StockFinancialReportsData(
+            symbol=code,
+            balance_sheet=self._to_records(reports["balance_sheet"]),
+            profit_sheet=self._to_records(reports["profit_sheet"]),
+            cash_flow_sheet=self._to_records(reports["cash_flow_sheet"]),
+        )

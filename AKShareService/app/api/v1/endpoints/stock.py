@@ -10,7 +10,8 @@ from app.schemas.stock import (
     StockQuoteResponse,
     StockShareOutBonusResponse,
     StockNameCodeListResponse,
-    StockShareholderTotalResponse
+    StockShareholderTotalResponse,
+    StockFinancialReportsResponse
 )
 from app.services.stock_service import StockDataUnavailableError, StockService
 
@@ -222,4 +223,54 @@ def get_shareholder_total(
 
     return StockShareholderTotalResponse(
         **success_response(data=data.model_dump(), msg="获取股东总数成功")
+    )
+
+
+@router.get(
+    "/get-financial-reports",
+    response_model=StockFinancialReportsResponse,
+    summary="获取三大财务报表",
+    description=(
+        "根据股票代码查询同花顺三大财务报表。\n\n"
+        "数据来源为 akshare（stock_balance_sheet_ths / stock_profit_sheet_ths / "
+        "stock_cash_flow_sheet_ths）。\n\n"
+        "三张表分别放在 data 的 `balance_sheet`、`profit_sheet`、`cash_flow_sheet` 字段中，"
+        "记录为 akshare 原始长表结构，列名映射与清洗由调用方完成。"
+    ),
+)
+def get_financial_reports(
+    service: Annotated[StockService, Depends(get_stock_service)],
+    symbol: Annotated[
+        str,
+        Query(
+            ...,
+            description="股票代码，例如 `600519`、`000001`。",
+            min_length=1,
+            examples=["600519"],
+        ),
+    ],
+    indicator: Annotated[
+        str,
+        Query(
+            description=(
+                "财报查询口径，默认 `按报告期`。"
+                "可选：`按报告期`/`一季度`/`二季度`/`三季度`/`四季度`/`按年度`。"
+            ),
+            examples=["按报告期"],
+        ),
+    ] = "按报告期",
+) -> StockFinancialReportsResponse:
+    try:
+        data = service.get_financial_reports(symbol=symbol, indicator=indicator)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return StockFinancialReportsResponse(
+        **success_response(data=data.model_dump(), msg="获取三大财务报表成功")
     )

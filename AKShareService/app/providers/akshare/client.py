@@ -138,3 +138,33 @@ class AKShareClient:
             raise AKShareClientError(f"akshare 未返回 {symbol} 的股东总数数据")
 
         return df
+
+    # 三大财务报表：报表标识 -> akshare 抓取函数
+    # 三个接口返回结构完全一致（都是长表），用映射统一驱动，避免三段重复代码
+    _FINANCIAL_REPORT_FETCHERS = {
+        "balance_sheet": ak.stock_balance_sheet_ths,
+        "profit_sheet": ak.stock_profit_sheet_ths,
+        "cash_flow_sheet": ak.stock_cash_flow_sheet_ths,
+    }
+
+    # 获取三大财务报表
+    def fetch_financial_reports(
+        self, symbol: str, indicator: str = "按报告期"
+    ) -> dict[str, pd.DataFrame]:
+        """调用 akshare 三大财务报表接口，返回 {报表标识: 原始 DataFrame}。"""
+        reports: dict[str, pd.DataFrame] = {}
+        try:
+            for statement, fetcher in self._FINANCIAL_REPORT_FETCHERS.items():
+                df: pd.DataFrame = fetcher(symbol=symbol, indicator=indicator)
+                # 单张报表可能缺失，先用空表占位，保证返回的 key 结构固定
+                reports[statement] = df if df is not None else pd.DataFrame()
+        except Exception as exc:  # noqa: BLE001 akshare 抛出的异常类型不稳定，统一收口
+            raise AKShareClientError(
+                f"akshare 查询 {symbol} 三大财务报表失败：{exc}"
+            ) from exc
+
+        # 三张表全为空才视为数据不可用；只有部分为空时保留空表返回
+        if all(df.empty for df in reports.values()):
+            raise AKShareClientError(f"akshare 未返回 {symbol} 的三大财务报表数据")
+
+        return reports

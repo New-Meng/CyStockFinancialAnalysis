@@ -180,3 +180,29 @@ class StockShareholderTotalResponse(BaseModel):
     msg: str = Field(description="接口处理结果说明。", examples=["获取股东总数成功"])
     data: StockShareholderTotalData = Field(description="股东总数数据主体。")
 
+
+# 三大财务报表获取
+class StockFinancialReportsData(BaseModel):
+    """三大财务报表数据主体。
+
+    三张表用独立字段承载而不是堆叠成一个列表：报表数量固定且语义互斥，
+    独立字段能让下游（Kotlin 服务）直接按名取用，无需再按标记位过滤。
+    字段值均为 akshare 原始长表记录，字段清洗在消费端完成。
+    """
+
+    symbol: str = Field(description="股票代码。", examples=["600519"])
+    balance_sheet: list[dict[str, Any]] = Field(
+        default_factory=list, description="资产负债表记录列表。"
+    )
+    profit_sheet: list[dict[str, Any]] = Field(
+        default_factory=list, description="利润表记录列表。"
+    )
+    cash_flow_sheet: list[dict[str, Any]] = Field(
+        default_factory=list, description="现金流量表记录列表。"
+    )
+
+
+class StockFinancialReportsResponse(BaseModel):
+    code: int = Field(description="业务状态码，0 表示成功。", examples=[0])
+    msg: str = Field(description="接口处理结果说明。", examples=["获取三大财务报表成功"])
+    data: StockFinancialReportsData = Field(description="三大财务报表数据主体。")
