@@ -8,7 +8,7 @@ from datetime import date
 import pandas as pd
 
 from app.providers.akshare.client import AKShareClientError
-from app.services.stock_service import StockDataUnavailableError, StockService
+from app.services.v1.stock_service import StockDataUnavailableError, StockService
 
 
 def _abstract_df() -> pd.DataFrame:

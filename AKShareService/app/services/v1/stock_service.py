@@ -8,7 +8,7 @@ from typing import Any
 import pandas as pd
 
 from app.providers.akshare.client import AKShareClient, AKShareClientError
-from app.schemas.stock import (
+from app.schemas.v1.stock import (
     StockFinancialReportsData,
     StockPriceData,
     StockQuoteData,

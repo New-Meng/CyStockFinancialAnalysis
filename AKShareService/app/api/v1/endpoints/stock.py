@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 
 from app.api.deps import get_stock_service
 from app.core.response import success_response
-from app.schemas.stock import (
+from app.schemas.v1.stock import (
     StockPriceResponse,
     StockQuoteResponse,
     StockShareOutBonusResponse,
@@ -13,9 +13,9 @@ from app.schemas.stock import (
     StockShareholderTotalResponse,
     StockFinancialReportsResponse
 )
-from app.services.stock_service import StockDataUnavailableError, StockService
+from app.services.v1.stock_service import StockDataUnavailableError, StockService
 
-router = APIRouter(prefix="/stocks", tags=["股票"])
+router = APIRouter(prefix="/stocks", tags=["股票-v1"])
 
 @router.get(
     "/get-stock-list",

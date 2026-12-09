@@ -3,7 +3,7 @@ from fastapi import APIRouter
 from app.core.response import success_response
 from app.schemas.common import HealthResponse
 
-router = APIRouter(prefix="/health", tags=["系统"])
+router = APIRouter(prefix="/health", tags=["系统-v1"])
 
 
 @router.get(

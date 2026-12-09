@@ -1,0 +1,68 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- namespace 必须等于 Mapper 接口的全限定名（reptilecallv2 包） -->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockShareOutBonusMapper">
+
+    <!--
+      幂等键 uk_ts_code_end_proc = (ts_code, end_date, div_proc)：
+      同一分红年度按「方案进度」分行保留（预披露 / 预案 / 股东大会通过 / 实施），
+      重复同步时同名进度覆盖自身，不会把「实施」冲成「预案」。
+
+      为什么不把 ann_date 放进键：上游对同一 (股票, 年度, 进度) 会给出同一公告日的两条记录，
+      数值有微差（实测 600519.SH 2025 年报预案：cash_div_tax 28.02423 / 27.993）。
+      放进键里等于承认它们是两条不同数据，表里会永久留着永远对不上的重复行；
+      现在的处理是 service 层去重（保留第一条）+ skipped 计数，一条线索都不丢。
+
+      可空列显式写 jdbcType=DATE / DECIMAL：未走到对应节点的日期本来就是 null，
+      不写 jdbcType 时 MyBatis 会退化成 JdbcType.OTHER，MySQL 驱动可能直接报错。
+
+      ON DUPLICATE KEY UPDATE 不更新 ts_code / end_date / div_proc —— 三个键列冲突时值必然相同。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_share_out_bonus_v2
+        (ts_code, end_date, div_proc, ann_date, stk_div, stk_bo_rate, stk_co_rate,
+         cash_div, cash_div_tax, record_date, ex_date, pay_date, div_listdate,
+         imp_ann_date, base_date, base_share)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.tsCode,jdbcType=VARCHAR},
+             #{it.endDate,jdbcType=DATE},
+             #{it.divProc,jdbcType=VARCHAR},
+             #{it.annDate,jdbcType=DATE},
+             #{it.stkDiv,jdbcType=DECIMAL},
+             #{it.stkBoRate,jdbcType=DECIMAL},
+             #{it.stkCoRate,jdbcType=DECIMAL},
+             #{it.cashDiv,jdbcType=DECIMAL},
+             #{it.cashDivTax,jdbcType=DECIMAL},
+             #{it.recordDate,jdbcType=DATE},
+             #{it.exDate,jdbcType=DATE},
+             #{it.payDate,jdbcType=DATE},
+             #{it.divListdate,jdbcType=DATE},
+             #{it.impAnnDate,jdbcType=DATE},
+             #{it.baseDate,jdbcType=DATE},
+             #{it.baseShare,jdbcType=DECIMAL})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        ann_date = VALUES(ann_date),
+        stk_div = VALUES(stk_div),
+        stk_bo_rate = VALUES(stk_bo_rate),
+        stk_co_rate = VALUES(stk_co_rate),
+        cash_div = VALUES(cash_div),
+        cash_div_tax = VALUES(cash_div_tax),
+        record_date = VALUES(record_date),
+        ex_date = VALUES(ex_date),
+        pay_date = VALUES(pay_date),
+        div_listdate = VALUES(div_listdate),
+        imp_ann_date = VALUES(imp_ann_date),
+        base_date = VALUES(base_date),
+        base_share = VALUES(base_share)
+    </insert>
+
+    <!-- 表内总条数，用于同步后核对「到底进了多少」 -->
+    <select id="countAll" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_share_out_bonus_v2
+    </select>
+
+</mapper>

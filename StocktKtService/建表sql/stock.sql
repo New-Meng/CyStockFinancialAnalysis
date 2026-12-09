@@ -31,6 +31,47 @@ CREATE TABLE IF NOT EXISTS `stock_code_name`
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='股票代码名称映射';
 
 
+-- 股票基础信息 v2：三方 GET /api/v2/stocks/get-stock-list（tushare stock_basic）
+-- 与 stock_code_name 并存而不是替换：v1 是 akshare 汇总的同花顺口径（A股+B股，code/type/bourse），
+-- v2 是 tushare 口径（17 个原生英文字段），字段集合不兼容，各存一张表，互不干扰。
+--
+-- 落库原则是「原封不动」：接口返回什么就存什么，不做字段裁剪、单位换算、名字映射。
+--   · list_date / delist_date 保持 tushare 原始的 "YYYYMMDD" 字符串 → VARCHAR(8)，
+--     不转 DATE，是为了不丢「00000000 / 空串」这类原始形态（转 DATE 会失败或变成 0000-00-00）；
+--     需要日期语义查询时用 STR_TO_DATE(list_date, '%Y%m%d')。
+--   · area / industry / fullname / enname 等文档标注「可能为空」的列一律允许 NULL。
+--
+-- 幂等键用 ts_code（600519.SH）而不是 symbol：ts_code 才是 tushare 的主键，
+-- symbol 只是去掉后缀的代码，跨市场理论上可能重复。
+CREATE TABLE IF NOT EXISTS `stock_code_name_v2`
+(
+    `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`      VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `symbol`       VARCHAR(16)     NOT NULL COMMENT '股票代码（不带交易所后缀）',
+    `name`         VARCHAR(64)     NOT NULL COMMENT '股票名称',
+    `area`         VARCHAR(32)              DEFAULT NULL COMMENT '地域',
+    `industry`     VARCHAR(64)              DEFAULT NULL COMMENT '所属行业',
+    `fullname`     VARCHAR(128)             DEFAULT NULL COMMENT '股票全称',
+    `enname`       VARCHAR(255)             DEFAULT NULL COMMENT '英文全称',
+    `cnspell`      VARCHAR(32)              DEFAULT NULL COMMENT '拼音缩写',
+    `market`       VARCHAR(32)              DEFAULT NULL COMMENT '市场类型：主板/创业板/科创板/CDR/北交所',
+    `exchange`     VARCHAR(16)              DEFAULT NULL COMMENT '交易所：SSE/SZSE/BSE',
+    `curr_type`    VARCHAR(16)              DEFAULT NULL COMMENT '交易货币，如 CNY',
+    `list_status`  VARCHAR(8)               DEFAULT NULL COMMENT '上市状态：L上市/D退市/G过会未交易/P暂停上市/UN未上市',
+    `list_date`    VARCHAR(8)               DEFAULT NULL COMMENT '上市日期，原始格式 YYYYMMDD',
+    `delist_date`  VARCHAR(8)               DEFAULT NULL COMMENT '退市日期，原始格式 YYYYMMDD',
+    `is_hs`        VARCHAR(8)               DEFAULT NULL COMMENT '是否沪深港通标的：N否/H沪股通/S深股通',
+    `act_name`     VARCHAR(128)             DEFAULT NULL COMMENT '实控人名称',
+    `act_ent_type` VARCHAR(64)              DEFAULT NULL COMMENT '实控人企业性质',
+    `created_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code` (`ts_code`),
+    KEY `idx_symbol` (`symbol`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='股票基础信息 v2（tushare 口径，字段原样落库）';
+
+
 -- ============================================================================
 -- 以下四张表对应四个「调用三方爬虫服务并落库」的接口
 -- 共同约定：唯一索引是幂等落库（INSERT ... ON DUPLICATE KEY UPDATE）的前提，不能省略；
@@ -223,3 +264,362 @@ CREATE TABLE IF NOT EXISTS `stock_sync_batch_cursor`
     PRIMARY KEY (`id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='批量同步单行游标：有行=有未完成的本轮';
+
+
+-- ============================================================================
+-- 财务关键指标 v2：三方 GET /api/v2/stocks/stock-data-single（tushare fina_indicator）
+--
+-- 与 stock_financial_indicator 的差别不是「加了几列」，而是**表形态完全不同**：
+--   · v1 是东财口径的**长表**：一行 = 一个报告期 × 一个指标（metric_name / metric_value）；
+--   · v2 是 tushare 原生**宽表**：一行 = 一个报告期，163 个指标各占一列。
+-- 宽表更贴上游、按报告期查询不用行转列；代价是列多，新增指标要 ALTER TABLE，
+-- 所以两张表并存而不是在一张表里做兼容。
+--
+-- 落库原则与 stock_code_name_v2 一致：字段名、字段值原封不动，不做裁剪和换算。
+--   · ts_code 用接口返回的权威值（如 600519.SH），与 stock_code_name_v2 同一口径；
+--   · ann_date / end_date 由 tushare 的 "YYYYMMDD" 转 DATE：财务报告期格式稳定，
+--     转成 DATE 后区间查询、排序都不用再拼字符串（不像 list_date 可能出现 00000000）；
+--   · 数值列统一 DECIMAL(28,6)：tushare 金额类到百亿级、比率类保留 4 位小数，
+--     28 位整数 + 6 位小数足够容纳，且避免 FLOAT/DOUBLE 的二进制误差；
+--   · update_flag 是 tushare 的更新标识（字符串），保持 VARCHAR。
+--
+-- 唯一键 uk_ts_code_end_date = (ts_code, end_date)：一期一行，重复同步靠 upsert 覆盖。
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS `stock_financial_indicator_v2`
+(
+    `id`          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`     VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `ann_date`    DATE                     DEFAULT NULL COMMENT '公告日期，tushare YYYYMMDD 转 DATE',
+    `end_date`    DATE            NOT NULL COMMENT '报告期，tushare YYYYMMDD 转 DATE',
+    `eps`                   DECIMAL(28, 6)          DEFAULT NULL COMMENT '基本每股收益',
+    `dt_eps`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '稀释每股收益',
+    `total_revenue_ps`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股营业总收入',
+    `revenue_ps`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股营业收入',
+    `capital_rese_ps`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股资本公积',
+    `surplus_rese_ps`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股盈余公积',
+    `undist_profit_ps`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股未分配利润',
+    `bps`                   DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股净资产',
+    `ocfps`                 DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股经营活动产生的现金流量净额',
+    `retainedps`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股留存收益',
+    `cfps`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股现金流量净额',
+    `ebit_ps`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股息税前利润',
+    `fcff_ps`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股企业自由现金流量',
+    `fcfe_ps`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股股东自由现金流量',
+    `diluted2_eps`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '期末摊薄每股收益',
+    `extra_item`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '非经常性损益',
+    `profit_dedt`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣除非经常性损益后的净利润',
+    `gross_margin`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '毛利',
+    `current_ratio`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '流动比率',
+    `quick_ratio`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '速动比率',
+    `cash_ratio`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '保守速动比率',
+    `netdebt`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '净债务',
+    `interestdebt`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '带息债务',
+    `current_exint`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '无息流动负债',
+    `noncurrent_exint`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '无息非流动负债',
+    `tangible_asset`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '有形资产',
+    `working_capital`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '营运资金',
+    `networking_capital`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '营运流动资本',
+    `invest_capital`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '全部投入资本',
+    `retained_earnings`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '留存收益',
+    `debt_to_assets`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '资产负债率',
+    `assets_to_eqt`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '权益乘数',
+    `dp_assets_to_eqt`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '权益乘数（杜邦分析）',
+    `currentdebt_to_debt`   DECIMAL(28, 6)          DEFAULT NULL COMMENT '流动负债/负债合计',
+    `longdeb_to_debt`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '非流动负债/负债合计',
+    `debt_to_eqt`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '产权比率',
+    `eqt_to_debt`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '归属于母公司的股东权益/负债合计',
+    `eqt_to_interestdebt`   DECIMAL(28, 6)          DEFAULT NULL COMMENT '归属于母公司的股东权益/带息债务',
+    `eqt_to_talcapital`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '归属于母公司的股东权益/全部投入资本',
+    `int_to_talcap`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '带息债务/全部投入资本',
+    `tangibleasset_to_debt` DECIMAL(28, 6)          DEFAULT NULL COMMENT '有形资产/负债合计',
+    `tangasset_to_intdebt`  DECIMAL(28, 6)          DEFAULT NULL COMMENT '有形资产/带息债务',
+    `tangibleasset_to_netdebt` DECIMAL(28, 6)          DEFAULT NULL COMMENT '有形资产/净债务',
+    `tbassets_to_totalassets` DECIMAL(28, 6)          DEFAULT NULL COMMENT '有形资产/总资产',
+    `ocf_to_debt`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/负债合计',
+    `ocf_to_shortdebt`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/流动负债',
+    `ocf_to_interestdebt`   DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/带息债务',
+    `ocf_to_netdebt`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/净债务',
+    `ebit_to_interest`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '已获利息倍数（EBIT/利息费用）',
+    `longdebt_to_workingcapital` DECIMAL(28, 6)          DEFAULT NULL COMMENT '长期债务与营运资金比率',
+    `ebitda_to_debt`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '息税折旧摊销前利润/负债合计',
+    `cash_to_liqdebt`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '货币资金/流动负债',
+    `cash_to_liqdebt_withinterest` DECIMAL(28, 6)          DEFAULT NULL COMMENT '货币资金/带息流动负债',
+    `op_to_liqdebt`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润/流动负债',
+    `op_to_debt`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润/负债合计',
+    `inv_turn`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '存货周转率',
+    `invturn_days`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '存货周转天数',
+    `ar_turn`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '应收账款周转率',
+    `arturn_days`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '应收账款周转天数',
+    `ca_turn`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '流动资产周转率',
+    `fa_turn`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '固定资产周转率',
+    `total_fa_trun`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '固定资产合计周转率',
+    `assets_turn`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '总资产周转率',
+    `turn_days`             DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业周期',
+    `op_income`             DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动净收益',
+    `valuechange_income`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '价值变动净收益',
+    `interst_income`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '利息费用',
+    `daa`                   DECIMAL(28, 6)          DEFAULT NULL COMMENT '折旧与摊销',
+    `ebit`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '息税前利润',
+    `ebitda`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '息税折旧摊销前利润',
+    `fcff`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '企业自由现金流量',
+    `fcfe`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '股权自由现金流量',
+    `fixed_assets`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '固定资产合计',
+    `rd_exp`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '研发投入合计',
+    `netprofit_margin`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售净利率',
+    `grossprofit_margin`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售毛利率',
+    `cogs_of_sales`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售成本率',
+    `expense_of_sales`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售期间费用率',
+    `profit_to_gr`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '净利润/营业总收入',
+    `saleexp_to_gr`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售费用/营业总收入',
+    `adminexp_of_gr`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '管理费用/营业总收入',
+    `finaexp_of_gr`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '财务费用/营业总收入',
+    `impai_ttm`             DECIMAL(28, 6)          DEFAULT NULL COMMENT '资产减值损失/营业总收入',
+    `gc_of_gr`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业总成本/营业总收入',
+    `op_of_gr`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润/营业总收入',
+    `ebit_of_gr`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '息税前利润/营业总收入',
+    `profit_to_op`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '利润总额/营业收入',
+    `profit_prefin_exp`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣除财务费用前营业利润',
+    `non_op_profit`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '非营业利润',
+    `op_to_ebt`             DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润/利润总额',
+    `nop_to_ebt`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '非营业利润/利润总额',
+    `ocf_to_profit`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/营业利润',
+    `opincome_of_ebt`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动净收益/利润总额',
+    `investincome_of_ebt`   DECIMAL(28, 6)          DEFAULT NULL COMMENT '价值变动净收益/利润总额',
+    `n_op_profit_of_ebt`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业外收支净额/利润总额',
+    `tax_to_ebt`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '所得税/利润总额',
+    `dtprofit_to_profit`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣除非经常性损益后的净利润/净利润',
+    `salescash_to_or`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售商品提供劳务收到的现金/营业收入',
+    `ocf_to_or`             DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/营业收入',
+    `ocf_to_opincome`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动现金流量净额/经营活动净收益',
+    `capitalized_to_da`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '资本支出/折旧和摊销',
+    `roe`                   DECIMAL(28, 6)          DEFAULT NULL COMMENT '净资产收益率',
+    `roe_waa`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '加权平均净资产收益率',
+    `roe_dt`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣除非经常性损益后的净资产收益率',
+    `roa`                   DECIMAL(28, 6)          DEFAULT NULL COMMENT '总资产报酬率',
+    `npta`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '总资产净利润',
+    `roic`                  DECIMAL(28, 6)          DEFAULT NULL COMMENT '投入资本回报率',
+    `roe_yearly`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '年化净资产收益率',
+    `roa2_yearly`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '年化总资产报酬率',
+    `roa_yearly`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '年化总资产净利率',
+    `roa_dp`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '总资产净利率（杜邦分析）',
+    `roic_yearly`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '年化投入资本回报率',
+    `roe_avg`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '平均净资产收益率（增发条件）',
+    `ca_to_assets`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '流动资产/总资产',
+    `nca_to_assets`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '非流动资产/总资产',
+    `q_opincome`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动单季度净收益',
+    `q_investincome`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '价值变动单季度净收益',
+    `q_dtprofit`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣非后单季度净利润',
+    `q_eps`                 DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股收益（单季度）',
+    `q_netprofit_margin`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售净利率（单季度）',
+    `q_gsprofit_margin`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售毛利率（单季度）',
+    `q_exp_to_sales`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售期间费用率（单季度）',
+    `q_profit_to_gr`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '净利润/营业总收入（单季度）',
+    `q_saleexp_to_gr`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售费用/营业总收入（单季度）',
+    `q_adminexp_to_gr`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '管理费用/营业总收入（单季度）',
+    `q_finaexp_to_gr`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '财务费用/营业总收入（单季度）',
+    `q_impair_to_gr_ttm`    DECIMAL(28, 6)          DEFAULT NULL COMMENT '资产减值损失/营业总收入（单季度）',
+    `q_gc_to_gr`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业总成本/营业总收入（单季度）',
+    `q_op_to_gr`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润/营业总收入（单季度）',
+    `q_roe`                 DECIMAL(28, 6)          DEFAULT NULL COMMENT '净资产收益率（单季度）',
+    `q_dt_roe`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣非净资产收益率（单季度）',
+    `q_npta`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '总资产净利润（单季度）',
+    `q_opincome_to_ebt`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营活动净收益/利润总额（单季度）',
+    `q_investincome_to_ebt` DECIMAL(28, 6)          DEFAULT NULL COMMENT '价值变动净收益/利润总额（单季度）',
+    `q_dtprofit_to_profit`  DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣非净利润/净利润（单季度）',
+    `q_salescash_to_or`     DECIMAL(28, 6)          DEFAULT NULL COMMENT '销售商品提供劳务收到的现金/营业收入（单季度）',
+    `q_ocf_to_sales`        DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营现金流/营业收入（单季度）',
+    `q_ocf_to_or`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营现金流/经营活动净收益（单季度）',
+    `basic_eps_yoy`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '基本每股收益同比增长率（%）',
+    `dt_eps_yoy`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '稀释每股收益同比增长率（%）',
+    `cfps_yoy`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股经营现金流同比增长率（%）',
+    `op_yoy`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润同比增长率（%）',
+    `ebt_yoy`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '利润总额同比增长率（%）',
+    `netprofit_yoy`         DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母净利润同比增长率（%）',
+    `dt_netprofit_yoy`      DECIMAL(28, 6)          DEFAULT NULL COMMENT '扣非归母净利润同比增长率（%）',
+    `ocf_yoy`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '经营现金流同比增长率（%）',
+    `roe_yoy`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '净资产收益率（摊薄）同比增长率（%）',
+    `bps_yoy`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '每股净资产相对年初增长率（%）',
+    `assets_yoy`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '资产总计相对年初增长率（%）',
+    `eqt_yoy`               DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母股东权益相对年初增长率（%）',
+    `tr_yoy`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业总收入同比增长率（%）',
+    `or_yoy`                DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业收入同比增长率（%）',
+    `equity_yoy`            DECIMAL(28, 6)          DEFAULT NULL COMMENT '净资产同比增长率（%）',
+    `q_gr_yoy`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业总收入同比增长率（%，单季度）',
+    `q_gr_qoq`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业总收入环比增长率（%，单季度）',
+    `q_sales_yoy`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业收入同比增长率（%，单季度）',
+    `q_sales_qoq`           DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业收入环比增长率（%，单季度）',
+    `q_op_yoy`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润同比增长率（%，单季度）',
+    `q_op_qoq`              DECIMAL(28, 6)          DEFAULT NULL COMMENT '营业利润环比增长率（%，单季度）',
+    `q_profit_yoy`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '净利润同比增长率（%，单季度）',
+    `q_profit_qoq`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '净利润环比增长率（%，单季度）',
+    `q_netprofit_yoy`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母净利润同比增长率（%，单季度）',
+    `q_netprofit_qoq`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母净利润环比增长率（%，单季度）',
+    `update_flag` VARCHAR(8)              DEFAULT NULL COMMENT '更新标识',
+    `created_at`  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_date` (`ts_code`, `end_date`),
+    KEY `idx_end_date` (`end_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='财务关键指标 v2（tushare 宽表，一期一行）';
+
+
+-- ============================================================================
+-- 以下三张是 v2 的「按 ts_code 落库」表，分别对应 Python 服务：
+--   日线行情     GET /api/v2/stocks/get-stock-price      （tushare daily）
+--   股东户数     GET /api/v2/stocks/get-shareholder-total（tushare stk_holdernumber）
+--   分红送股     GET /api/v2/stocks/get-share-out-bonus  （tushare dividend）
+--
+-- 与 v1 四张表的三个差别（都是刻意的，不是历史包袱）：
+--   1. 幂等键用 ts_code（600519.SH）而不是 6 位 code：v2 全程 tushare 口径，
+--      用 code 做键会丢掉交易所后缀，与 stock_code_name_v2 无法直接 join；
+--   2. 日期列一律 DATE：tushare 给的是 "YYYYMMDD" 文本，落库前解析。
+--      解析失败的行直接跳过并计入 skipped —— 日期是唯一键的一部分，存不下就没法幂等；
+--   3. 数值列一律 DECIMAL：价格、分红要参与收益率/股息率计算，FLOAT 的二进制误差会滚雪球。
+--
+-- 三张表都保留 created_at / updated_at：v1 的表也有，排查「这条是哪次同步写的」时唯一可依的线索。
+-- ============================================================================
+
+
+-- 日线行情（tushare daily，不复权口径）
+-- 幂等键 (ts_code, trade_date)：一只股票一个交易日只有一行。
+-- 不建 adjust 列是刻意的：tushare daily 只给不复权价格，v1 的 qfq/hfq 三桶口径在这里不存在，
+-- 加一列恒为 '' 的 adjust 只会让唯一索引多一列无用字段。
+-- 列名与 tushare 原生字段一一对应（open/high/low/close/pre_close/change/pct_chg/vol/amount），
+-- 便于和上游报文逐列对照；`change` 是 MySQL 关键字，SQL 里需反引号。
+-- vol 单位是手、amount 单位是千元（tushare 原始口径），落库不做换算 —— 换算了就再也对不回上游。
+CREATE TABLE IF NOT EXISTS `stock_price_daily_v2`
+(
+    `id`         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`    VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `trade_date` DATE            NOT NULL COMMENT '交易日',
+    `open`       DECIMAL(20, 4)           DEFAULT NULL COMMENT '开盘价（元）',
+    `high`       DECIMAL(20, 4)           DEFAULT NULL COMMENT '最高价（元）',
+    `low`        DECIMAL(20, 4)           DEFAULT NULL COMMENT '最低价（元）',
+    `close`      DECIMAL(20, 4)           DEFAULT NULL COMMENT '收盘价（元）',
+    `pre_close`  DECIMAL(20, 4)           DEFAULT NULL COMMENT '昨收价（除权价，元）',
+    `change`     DECIMAL(20, 4)           DEFAULT NULL COMMENT '涨跌额（元）',
+    `pct_chg`    DECIMAL(20, 4)           DEFAULT NULL COMMENT '涨跌幅（%），基于除权后昨收',
+    `vol`        DECIMAL(24, 4)           DEFAULT NULL COMMENT '成交量（手，不含盘后）',
+    `amount`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '成交额（千元，不含盘后）',
+    `ah_vol`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '盘后成交量（手），默认不返回',
+    `ah_amount`  DECIMAL(24, 4)           DEFAULT NULL COMMENT '盘后成交额（千元），默认不返回',
+    `created_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_trade_date` (`ts_code`, `trade_date`),
+    -- 按交易日拉全市场（"某天所有股票"）时的入口；按股票查区间走上面的唯一索引最左前缀
+    KEY `idx_trade_date` (`trade_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='日线行情 v2（tushare daily，不复权）';
+
+
+-- 历史股东户数（tushare stk_holdernumber）
+-- 幂等键 (ts_code, end_date)：一只股票一个报告期末一条。
+-- end_date 是「截止日期（报告期末）」，ann_date 是「公告日期」，两者含义不同，别混用：
+-- 按公告日区间分批拉取时（上游单次上限 5500 行），落库仍然按截止日期做幂等键。
+-- holder_num 允许 NULL：tushare 偶发给空值，置 0 会把「未知」当成「零股东」，是更糟的错误。
+CREATE TABLE IF NOT EXISTS `stock_shareholder_total_v2`
+(
+    `id`         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`    VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `end_date`   DATE            NOT NULL COMMENT '截止日期（报告期末）',
+    `ann_date`   DATE                     DEFAULT NULL COMMENT '公告日期',
+    `holder_num` BIGINT                   DEFAULT NULL COMMENT '股东户数',
+    `created_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_date` (`ts_code`, `end_date`),
+    -- 「某个报告期全市场股东户数」是最常见的横向对比查询
+    KEY `idx_end_date` (`end_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='历史股东户数 v2（tushare stk_holdernumber）';
+
+
+-- 分红送股（tushare dividend）
+-- 幂等键不是 (ts_code, end_date)：同一分红年度会有多条进度记录
+-- （预披露 / 预案 / 股东大会通过 / 实施），只用两列会把「实施」覆盖成「预案」。
+-- 加上 div_proc 之后，一个分红年度最多留 4 行，语义正好是「同一方案的四个阶段」。
+--
+-- 刻意**不把 ann_date 放进唯一键**：上游对同一 (股票, 年度, 进度) 会给出同一公告日的两条记录，
+-- 数值有微差（实测 600519.SH 的 2025 年报预案：cash_div_tax 28.02423 / 27.993），
+-- 放进键里等于承认它们是两条不同数据，只会让表里堆积永远对不上的重复行。
+-- 因此 ann_date 只作为普通列（后写覆盖），同一键的重复行在 service 层去重并计入 skipped。
+--
+-- 取最终方案请筛 div_proc='实施'：只有这一条的 ex_date / record_date / cash_div 是最终值。
+-- div_proc 声明成 NOT NULL DEFAULT ''：唯一键里的 NULL 不参与去重（MySQL 允许多行 NULL），
+-- 一旦上游漏给进度，重复同步就会不断插新行。
+CREATE TABLE IF NOT EXISTS `stock_share_out_bonus_v2`
+(
+    `id`            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`       VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `end_date`      DATE            NOT NULL COMMENT '分红年度（报告期末）',
+    `ann_date`      DATE                     DEFAULT NULL COMMENT '公告日（预案、决案）',
+    `div_proc`      VARCHAR(32)     NOT NULL DEFAULT '' COMMENT '实施进度：预披露/预案/股东大会通过/实施',
+    `stk_div`       DECIMAL(20, 6)           DEFAULT NULL COMMENT '每股送转合计（股）',
+    `stk_bo_rate`   DECIMAL(20, 6)           DEFAULT NULL COMMENT '每股送股比例（股）',
+    `stk_co_rate`   DECIMAL(20, 6)           DEFAULT NULL COMMENT '每股转增比例（股）',
+    `cash_div`      DECIMAL(20, 6)           DEFAULT NULL COMMENT '每股分红（税后，元）',
+    `cash_div_tax`  DECIMAL(20, 6)           DEFAULT NULL COMMENT '每股分红（税前，元）',
+    `record_date`   DATE                     DEFAULT NULL COMMENT '股权登记日',
+    `ex_date`       DATE                     DEFAULT NULL COMMENT '除权除息日',
+    `pay_date`      DATE                     DEFAULT NULL COMMENT '派息日',
+    `div_listdate`  DATE                     DEFAULT NULL COMMENT '红股上市日',
+    `imp_ann_date`  DATE                     DEFAULT NULL COMMENT '实施公告日',
+    `base_date`     DATE                     DEFAULT NULL COMMENT '基准日（文档标N，默认不返回）',
+    `base_share`    DECIMAL(24, 4)           DEFAULT NULL COMMENT '基准股本（万股，文档标N）',
+    `created_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_proc` (`ts_code`, `end_date`, `div_proc`),
+    -- 「某天除权除息的所有股票」：算股息率、校正前复权价格都要按 ex_date 反查
+    KEY `idx_ex_date` (`ex_date`),
+    KEY `idx_ts_code_ex_date` (`ts_code`, `ex_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='分红送股 v2（tushare dividend）';
+
+
+-- ============================================================================
+-- v2 同步账本：一条记录 = 一次「同步动作」的结局
+--
+-- 记录粒度刻意定在「一次可独立重试的最小单元」，也就是用户口中的「期号」：
+--   · 关键指标     一期一条           task_key = 20250930
+--   · 日线行情     一次调用一条       task_key = 600519.SH|20261201|20261208
+--   · 股东户数     一次调用一条       task_key = 600519.SH
+--   · 分红送股     一次调用一条       task_key = 600519.SH|实施
+-- 这样「指标全量跑到第 8 期挂了」在库里是 8 行而非 1 行，
+-- 能直接 SELECT 出失败的期号去补，而不是翻日志找。
+--
+-- 为什么不复用 v1 的 stock_sync_task：
+-- 那张表是「一只股票 × 一种任务」的长期水位线（last_success_at），
+-- 语义是「这条链路整体成功过没有」；本表是逐次的执行流水，一次失败不改写历史成功。
+-- 两者混用会让「昨天成功、今天失败」只能表达成一种状态，必然有一个是错的。
+--
+-- task_type 用字符串而不是 tinyint：新增任务只需要在 SyncLedgerTaskType 枚举里加一项，
+-- 不改 DDL、不改 mapper —— 这是「方便扩展」的全部成本。
+-- ============================================================================
+CREATE TABLE IF NOT EXISTS `stock_sync_ledger_v2`
+(
+    `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `batch_id`     VARCHAR(40)     NOT NULL COMMENT '批次 id：一轮全量共享一个；单次调用自成一批',
+    `task_type`    VARCHAR(32)     NOT NULL COMMENT '任务类型：INDICATOR/SHAREHOLDER_TOTAL/SHARE_OUT_BONUS/PRICE_DAILY…',
+    `task_key`     VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '期号/任务键：指标=报告期，其余=定位条件串',
+    `status`       VARCHAR(16)     NOT NULL COMMENT '结果：SUCCESS=有数据入库 / EMPTY=上游 0 行 / FAILED=最终失败',
+    `attempts`     TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '尝试次数：1=一次成功，2=重试过一次才成功或最终失败',
+    `total_rows`   INT             NOT NULL DEFAULT 0 COMMENT '上游原始行数',
+    `saved_rows`   INT             NOT NULL DEFAULT 0 COMMENT '入库行数',
+    `skipped_rows` INT             NOT NULL DEFAULT 0 COMMENT '跳过行数（脏行 + 重复行）',
+    `error_msg`    VARCHAR(500)             DEFAULT NULL COMMENT '失败原因，截断 500 字；成功为 NULL',
+    `started_at`   DATETIME        NOT NULL COMMENT '开始时间',
+    `finished_at`  DATETIME        NOT NULL COMMENT '结束时间',
+    `cost_ms`      INT             NOT NULL DEFAULT 0 COMMENT '总耗时（含重试等待）',
+    `created_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    -- 同一批里同一任务同一期只该有一条：重试框架重复写时靠它覆盖而不是堆积
+    UNIQUE KEY `uk_batch_task_key` (`batch_id`, `task_type`, `task_key`),
+    -- 「上一轮哪些期失败了」：最常用的查询就是 (task_type, status) 反查
+    KEY `idx_task_status_time` (`task_type`, `status`, `finished_at`),
+    KEY `idx_batch` (`batch_id`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='v2 同步账本（逐次执行流水）';

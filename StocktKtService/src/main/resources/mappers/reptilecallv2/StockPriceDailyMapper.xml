@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名（reptilecallv2 包）。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载，
+  因此必须位于 src/main/resources/mappers/ 下。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockPriceDailyMapper">
+
+    <!--
+      幂等键 uk_ts_code_trade_date = (ts_code, trade_date)：一只股票一个交易日只有一行。
+
+      列名与 tushare daily 的字段原名一一对应（open/high/low/close/pre_close/change/pct_chg/
+      vol/amount/ah_vol/ah_amount），是为了能拿上游报文逐列对照；
+      Kotlin 实体里叫 openPrice / priceChange（`open` 是修饰符关键字、`change` 语义含糊），
+      映射关系就在这份 VALUES 里，一处看清。
+
+      `change` 是 MySQL 关键字，必须加反引号。
+
+      可空列显式写 jdbcType：项目没开 jdbcTypeForNull，不写的话 MyBatis 在 null 上
+      会退化成 JdbcType.OTHER，MySQL 驱动可能直接报错。
+
+      ON DUPLICATE KEY UPDATE 刻意不更新 ts_code / trade_date —— 它们是唯一键，冲突时值必然相同。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_price_daily_v2
+        (ts_code, trade_date, `open`, high, low, `close`, pre_close, `change`, pct_chg,
+         vol, amount, ah_vol, ah_amount)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.tsCode,jdbcType=VARCHAR},
+             #{it.tradeDate,jdbcType=DATE},
+             #{it.openPrice,jdbcType=DECIMAL},
+             #{it.highPrice,jdbcType=DECIMAL},
+             #{it.lowPrice,jdbcType=DECIMAL},
+             #{it.closePrice,jdbcType=DECIMAL},
+             #{it.preClose,jdbcType=DECIMAL},
+             #{it.priceChange,jdbcType=DECIMAL},
+             #{it.pctChg,jdbcType=DECIMAL},
+             #{it.vol,jdbcType=DECIMAL},
+             #{it.amount,jdbcType=DECIMAL},
+             #{it.ahVol,jdbcType=DECIMAL},
+             #{it.ahAmount,jdbcType=DECIMAL})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        `open` = VALUES(`open`),
+        high = VALUES(high),
+        low = VALUES(low),
+        `close` = VALUES(`close`),
+        pre_close = VALUES(pre_close),
+        `change` = VALUES(`change`),
+        pct_chg = VALUES(pct_chg),
+        vol = VALUES(vol),
+        amount = VALUES(amount),
+        ah_vol = VALUES(ah_vol),
+        ah_amount = VALUES(ah_amount)
+    </insert>
+
+</mapper>

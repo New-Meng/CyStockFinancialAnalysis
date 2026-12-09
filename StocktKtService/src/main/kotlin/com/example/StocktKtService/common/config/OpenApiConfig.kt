@@ -58,4 +58,12 @@ class OpenApiConfig {
         .pathsToMatch("/api/v1/reptile/**")
         .addOpenApiCustomiser(customizer)
         .build()
+
+    @Bean
+    fun reptileApiV2(customizer: ApiResultOpenApiCustomizer): GroupedOpenApi = GroupedOpenApi.builder()
+        .group("2-爬虫服务调用api")
+        .displayName("爬虫服务调用V2")
+        .pathsToMatch("/api/v2/reptile/**")
+        .addOpenApiCustomiser(customizer)
+        .build()
 }

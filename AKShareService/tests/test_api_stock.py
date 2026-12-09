@@ -10,7 +10,7 @@ from fastapi.testclient import TestClient
 from app.api.deps import get_stock_service
 from app.main import app
 from app.providers.akshare.client import AKShareClientError
-from app.services.stock_service import StockService
+from app.services.v1.stock_service import StockService
 
 
 def _abstract_df() -> pd.DataFrame:

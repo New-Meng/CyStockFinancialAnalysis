@@ -1,0 +1,111 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- namespace 必须等于 Mapper 接口的全限定名（reptilecallv2 包） -->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockSyncLedgerMapper">
+
+    <!--
+      显式 resultMap：项目没开 map-underscore-to-camel-case（见 MyBatisMapperConfig），
+      不写它的话 batch_id / task_type 这些列会静默映射不上，取出来全是 null/默认值。
+      这种错误不报错、只在读接口上表现为「字段都是空的」，所以这里逐个列写明。
+    -->
+    <resultMap id="ledgerMap" type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockSyncLedgerEntity">
+        <id property="id" column="id"/>
+        <result property="batchId" column="batch_id"/>
+        <result property="taskType" column="task_type"/>
+        <result property="taskKey" column="task_key"/>
+        <result property="status" column="status"/>
+        <result property="attempts" column="attempts"/>
+        <result property="totalRows" column="total_rows"/>
+        <result property="savedRows" column="saved_rows"/>
+        <result property="skippedRows" column="skipped_rows"/>
+        <result property="errorMsg" column="error_msg"/>
+        <result property="startedAt" column="started_at"/>
+        <result property="finishedAt" column="finished_at"/>
+        <result property="costMs" column="cost_ms"/>
+    </resultMap>
+
+    <!--
+      幂等键 uk_batch_task_key = (batch_id, task_type, task_key)。
+
+      冲突时覆盖结果类字段，但**不覆盖 created_at**：它记的是「第一次写下这条的时刻」，
+      被重试改写后，「第一次尝试在几点」这条排查线索就没了。
+
+      task_key NOT NULL DEFAULT ''：唯一键里的 NULL 不参与去重（MySQL 允许多行 NULL），
+      一旦某次调用没有期号而实体里给的是 null，重复写就会不断插新行。实体侧统一成 ""。
+    -->
+    <insert id="upsert">
+        INSERT INTO stock_sync_ledger_v2
+        (batch_id, task_type, task_key, status, attempts,
+         total_rows, saved_rows, skipped_rows, error_msg,
+         started_at, finished_at, cost_ms)
+        VALUES
+        (#{batchId,jdbcType=VARCHAR},
+         #{taskType,jdbcType=VARCHAR},
+         #{taskKey,jdbcType=VARCHAR},
+         #{status,jdbcType=VARCHAR},
+         #{attempts,jdbcType=TINYINT},
+         #{totalRows,jdbcType=INTEGER},
+         #{savedRows,jdbcType=INTEGER},
+         #{skippedRows,jdbcType=INTEGER},
+         #{errorMsg,jdbcType=VARCHAR},
+         #{startedAt,jdbcType=TIMESTAMP},
+         #{finishedAt,jdbcType=TIMESTAMP},
+         #{costMs,jdbcType=INTEGER})
+        ON DUPLICATE KEY UPDATE
+        status = VALUES(status),
+        attempts = VALUES(attempts),
+        total_rows = VALUES(total_rows),
+        saved_rows = VALUES(saved_rows),
+        skipped_rows = VALUES(skipped_rows),
+        error_msg = VALUES(error_msg),
+        started_at = VALUES(started_at),
+        finished_at = VALUES(finished_at),
+        cost_ms = VALUES(cost_ms)
+    </insert>
+
+    <!-- 某一批的全部记录，按写入顺序 -->
+    <select id="selectByBatch" resultMap="ledgerMap">
+        SELECT id, batch_id, task_type, task_key, status, attempts,
+               total_rows, saved_rows, skipped_rows, error_msg,
+               started_at, finished_at, cost_ms
+        FROM stock_sync_ledger_v2
+        WHERE batch_id = #{batchId}
+        ORDER BY id
+    </select>
+
+    <!--
+      最近 N 条，两个过滤条件都可为 null。
+      ORDER BY id DESC 而不是 finished_at DESC：同一秒内完成的记录用 id 才能稳定排序，
+      时间列精度只到秒，排序结果会在这类场景下跳动。
+    -->
+    <select id="selectRecent" resultMap="ledgerMap">
+        SELECT id, batch_id, task_type, task_key, status, attempts,
+               total_rows, saved_rows, skipped_rows, error_msg,
+               started_at, finished_at, cost_ms
+        FROM stock_sync_ledger_v2
+        <where>
+            <if test="taskType != null and taskType != ''">
+                AND task_type = #{taskType}
+            </if>
+            <if test="status != null and status != ''">
+                AND status = #{status}
+            </if>
+        </where>
+        ORDER BY id DESC
+        LIMIT #{limit}
+    </select>
+
+    <!-- 某一批里指定状态的记录：「上一轮哪些期失败了」 -->
+    <select id="selectByBatchAndStatus" resultMap="ledgerMap">
+        SELECT id, batch_id, task_type, task_key, status, attempts,
+               total_rows, saved_rows, skipped_rows, error_msg,
+               started_at, finished_at, cost_ms
+        FROM stock_sync_ledger_v2
+        WHERE batch_id = #{batchId}
+          AND status = #{status}
+        ORDER BY id
+    </select>
+
+</mapper>

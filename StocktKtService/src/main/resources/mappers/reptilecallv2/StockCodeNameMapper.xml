@@ -1,0 +1,74 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名（注意是 reptilecallv2 包）。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载，
+  因此必须位于 src/main/resources/mappers/ 下（不能放 src/main/kotlin）。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockCodeNameMapper">
+
+    <!--
+      id 必须等于接口方法名 upsertBatch。
+      一次 INSERT 写入整批数据，依赖表上的唯一索引 uk_ts_code：
+        ts_code 不存在 -> 新增
+        ts_code 已存在 -> 更新其余 16 个字段，id 与 created_at 保持不变
+      因此同一份数据重复同步不会产生重复行。
+
+      可空列全部显式写 jdbcType=VARCHAR：项目里没开 jdbcTypeForNull，
+      不写的话 MyBatis 在 null 上会退化成 JdbcType.OTHER，MySQL 驱动可能直接报错。
+
+      注意：列清单与 VALUES 里的占位符必须一一对应（17 列 17 个值），
+      少写一个会直接报 Column count doesn't match value count。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_code_name_v2 (ts_code, symbol, name, area, industry, fullname, enname,
+                                        cnspell, market, exchange, curr_type, list_status,
+                                        list_date, delist_date, is_hs, act_name, act_ent_type)
+        VALUES
+        <!-- collection="list" 对应接口上的 @Param("list")，item 是循环变量名 -->
+        <foreach collection="list" item="it" separator=",">
+            (#{it.tsCode,jdbcType=VARCHAR},
+             #{it.symbol,jdbcType=VARCHAR},
+             #{it.name,jdbcType=VARCHAR},
+             #{it.area,jdbcType=VARCHAR},
+             #{it.industry,jdbcType=VARCHAR},
+             #{it.fullname,jdbcType=VARCHAR},
+             #{it.enname,jdbcType=VARCHAR},
+             #{it.cnspell,jdbcType=VARCHAR},
+             #{it.market,jdbcType=VARCHAR},
+             #{it.exchange,jdbcType=VARCHAR},
+             #{it.currType,jdbcType=VARCHAR},
+             #{it.listStatus,jdbcType=VARCHAR},
+             #{it.listDate,jdbcType=VARCHAR},
+             #{it.delistDate,jdbcType=VARCHAR},
+             #{it.isHs,jdbcType=VARCHAR},
+             #{it.actName,jdbcType=VARCHAR},
+             #{it.actEntType,jdbcType=VARCHAR})
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        symbol = VALUES(symbol),
+        name = VALUES(name),
+        area = VALUES(area),
+        industry = VALUES(industry),
+        fullname = VALUES(fullname),
+        enname = VALUES(enname),
+        cnspell = VALUES(cnspell),
+        market = VALUES(market),
+        exchange = VALUES(exchange),
+        curr_type = VALUES(curr_type),
+        list_status = VALUES(list_status),
+        list_date = VALUES(list_date),
+        delist_date = VALUES(delist_date),
+        is_hs = VALUES(is_hs),
+        act_name = VALUES(act_name),
+        act_ent_type = VALUES(act_ent_type)
+    </insert>
+
+    <!-- 表内总条数，用于同步后核对「到底进了多少」；表只有几千行，COUNT(*) 代价可忽略 -->
+    <select id="countAll" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_code_name_v2
+    </select>
+
+</mapper>

@@ -79,6 +79,34 @@ uv run uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 | POST | `/sync-stock-price?symbol=600519&startDate=&endDate=&adjust=` | 按指定区间同步日线（给什么拉什么） |
 | POST | `/stock-price-history?symbol=600519&startDate=&endDate=&adjust=` | 日线**增量**落库：有数据从最近交易日续拉，无数据默认 2015-01-01，已覆盖则不打上游；只返回落库统计 |
 
+**v2 接口**（前缀是 `/api/v2/reptile`，字段口径与 v1 不兼容，各存一张表）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/v2/reptile/sync-stock-list` | 调 Python `/api/v2/stocks/get-stock-list`（tushare）→ `stock_code_name_v2`，17 个字段原样落库，按 `ts_code` 幂等 |
+| POST | `/api/v2/reptile/sync-stock-indicator?period=20250930` | 单期关键指标（全市场一期）→ `stock_financial_indicator_v2`，按 `(ts_code, end_date)` 幂等 |
+| POST | `/api/v2/reptile/sync-stock-indicator/full?startDate=&endDate=` | **全量逐期**：区间展开成报告期（只取季度末）逐期拉，默认 2015-01-01 至今约 47 期；异步执行，立即返回快照 |
+| POST | `/api/v2/reptile/sync-stock-indicator/stop` | 停止全量；协作式，当前这一期跑完才停，已入库的期保留 |
+| GET | `/api/v2/reptile/sync-stock-indicator/status` | 全量进度快照（start/stop/status 同一结构）；结束后保留上一轮结果 |
+| POST | `/api/v2/reptile/sync-stock-price?tsCode=&tradeDate=&startDate=&endDate=` | 日线行情（不复权）→ `stock_price_daily_v2`，按 `(ts_code, trade_date)` 幂等；不传 `tsCode` 即当日全市场 |
+| POST | `/api/v2/reptile/sync-shareholder-total?tsCode=&annDate=&enddate=&startDate=&endDate=` | 历史股东户数 → `stock_shareholder_total_v2`，按 `(ts_code, end_date)` 幂等；`enddate` 是报告期末、`endDate` 是公告期末，两者不同 |
+| POST | `/api/v2/reptile/sync-share-out-bonus?tsCode=&annDate=&recordDate=&exDate=&impAnnDate=&divProc=` | 分红送股 → `stock_share_out_bonus_v2`，按 `(ts_code, end_date, div_proc)` 幂等；取最终方案筛 `divProc=实施` |
+| GET | `/api/v2/reptile/sync-ledger?batchId=&taskType=&status=&limit=` | **同步账本**：四类同步逐次一条（批次 / 期号 / 状态 / 尝试次数 / 行数 / 错误 / 时间），失败可追溯 |
+
+全量逐期为什么要拆：tushare 单次上限 12000 行，一期约 5600~7200 行，两三期就触顶被静默截断，
+所以只能一期一个请求。每期约 20~25 秒（报文约 16MB），47 期约 15~20 分钟；单期失败不中断整轮，
+失败期进 `failedList`，用单期接口补即可。
+
+**失败与重试**：上游 502（连接失败 / 超时 / 上游 5xx）自动重试一次，间隔 2 秒；
+上游业务错（含 tushare 限流）与 400 入参错不重试 —— 重试只会再撞一次限流墙。
+每次执行的结果都写进 `stock_sync_ledger_v2`：`status` 三态 SUCCESS / EMPTY / FAILED，
+`attempts=2` 配 SUCCESS 表示「重试救回来了」。全量的一轮共享一个 `batchId`（在 status 里返回），
+拿它查账本就能拿到「这一轮到底哪几期失败了」，不依赖内存快照也不依赖日志。
+
+v2 的代码全部放在 `reptilecallv2` 包下（`model / client / mybatis.entity / mybatis.mapper / service / controller` 各一个同名子包），
+类名与 v1 一致、靠包区分；`resources/mappers/reptilecallv2/` 下是对应的 XML。要整体下线 v2 时删掉这些目录即可。
+
+
 **编排接口**（自动串多块 + 记账 + 批量）
 
 | 方法 | 路径 | 说明 |
@@ -150,12 +178,17 @@ mvn spring-boot:run
 | 表 | 幂等键 | 说明 |
 | --- | --- | --- |
 | `stock_code_name` | `code` | 股票代码名称映射，批量同步的候选全集 |
+| `stock_code_name_v2` | `ts_code` | v2 股票基础信息（tushare 口径，17 字段原样存，与上一张表并存不替换） |
 | `stock_shareholder_total` | `(code, end_date)` | 股东户数，一个统计截止日一条 |
 | `stock_price_daily` | `(code, trade_date, adjust)` | 日线行情；`adjust` 必须进键，否则前复权/不复权互相覆盖 |
 | `stock_financial_indicator` | `(code, report_date, metric_name)` | 关键指标长表（报告期 × 指标），透视宽表在查询侧做 |
 | `stock_share_out_bonus` | `(code, report_period)` | 历史分红；`report_period` 是文本，三方混格式 |
 | `stock_sync_task` | `(code, task_type)` | 执行账本：每只股票每块任务一行，只覆盖不累积 |
 | `stock_sync_batch_cursor` | `id`（固定 1，最多一行） | 批量同步游标：有行 = 有未完成的本轮 |
+| `stock_price_daily_v2` | `(ts_code, trade_date)` | v2 日线（不复权），`vol` 单位手、`amount` 单位千元，不做换算 |
+| `stock_shareholder_total_v2` | `(ts_code, end_date)` | v2 股东户数，`holder_num` 允许 NULL（未知 ≠ 零股东） |
+| `stock_share_out_bonus_v2` | `(ts_code, end_date, div_proc)` | v2 分红送股；键里刻意不放 `ann_date`，同键重复行保留第一条并计入 skipped |
+| `stock_sync_ledger_v2` | `(batch_id, task_type, task_key)` | v2 同步账本（逐次执行流水）：状态 / 尝试次数 / 行数 / 错误 / 时间 |
 
 ### 操作同步步骤
 
