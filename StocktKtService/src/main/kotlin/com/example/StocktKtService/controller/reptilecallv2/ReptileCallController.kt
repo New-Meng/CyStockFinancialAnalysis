@@ -2,10 +2,14 @@ package com.example.StocktKtService.controller.reptilecallv2
 
 import com.example.StocktKtService.model.reptilecall.SyncResult
 import com.example.StocktKtService.model.reptilecallv2.IndicatorFullSyncSnapshot
+import com.example.StocktKtService.model.reptilecallv2.StockAllSyncSnapshot
+import com.example.StocktKtService.model.reptilecallv2.StockIncrementalSnapshot
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockSyncLedgerEntity
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
+import com.example.StocktKtService.service.reptilecallv2.StockAllSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
+import com.example.StocktKtService.service.reptilecallv2.StockIncrementalSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockIndicatorFullSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockIndicatorSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockPriceSyncService
@@ -21,7 +25,7 @@ import org.springframework.web.bind.annotation.RestController
 
 /**
  * 爬虫服务调用入口 **v2**：同步股票基础信息、关键指标（单期 / 全量逐期）、
- * 日线行情、历史股东户数、分红送股。
+ * 每日指标、历史股东户数、分红送股。
  *
  * 为什么单开一个包而不是在 v1 的 controller 里加个 /v2/xxx 的路径：
  * v2 的字段口径与 v1 不兼容（tushare 原生字段 vs 同花顺汇总后的 code/type/bourse），
@@ -44,6 +48,8 @@ class ReptileCallController(
     private val stockPriceSyncService: StockPriceSyncService,
     private val shareholderTotalSyncService: ShareholderTotalSyncService,
     private val shareOutBonusSyncService: ShareOutBonusSyncService,
+    private val stockAllSyncService: StockAllSyncService,
+    private val stockIncrementalSyncService: StockIncrementalSyncService,
     private val syncLedgerService: SyncLedgerService
 ) {
 
@@ -98,6 +104,13 @@ class ReptileCallController(
         @Parameter(description = "指定报告期，格式 YYYYMMDD；如 20250930 表示三季报（推荐，一次一期）", example = "20250930")
         @RequestParam("period", required = false) period: String?,
 
+        @Parameter(
+            description = "股票代码，如 600519.SH。传了就只同步这一只（可不带任何期限条件）；" +
+                "不传则按期限拉全市场",
+            example = "600519.SH"
+        )
+        @RequestParam("tsCode", required = false) tsCode: String?,
+
         @Parameter(description = "报告期起，格式 YYYYMMDD", example = "20250101")
         @RequestParam("startDate", required = false) startDate: String?,
 
@@ -110,7 +123,8 @@ class ReptileCallController(
         period = period,
         startDate = startDate,
         endDate = endDate,
-        annDate = annDate
+        annDate = annDate,
+        tsCode = tsCode
     )
 
     /**
@@ -150,6 +164,90 @@ class ReptileCallController(
     ): IndicatorFullSyncSnapshot = stockIndicatorFullSyncService.start(startDate, endDate)
 
     /**
+     * 增量刷新关键指标（v2）：窗口由服务端按「账本水位 + 库内每期行数」自动算出。
+     *
+     * 三种用法：
+     * · 什么都不传 —— 最近 2 期无条件重刷，更早的缺口自动往前补（补到连续两期都有数据为止）；
+     * · `period=20260930` —— 只跑这一期，跳过推算（手工补某一期）；
+     * · `lookbackPeriods` / `maxGapPeriods` —— 微调自动窗口。
+     *
+     * 水位为什么以「库内每期行数」为准而不是账本：账本说跑过、库里却是空壳
+     * （上游截断/落库中断）只有行数看得出来；反过来账本被清理过、库里数据还在的情况，
+     * 只看账本会把 47 期全判成缺口。数据本身才是最终事实。
+     *
+     * 编排、账本、进度、停止全部复用 full 那一套，status / stop 两个接口通用。
+     */
+    @Operation(
+        summary = "增量刷新关键指标（v2，异步；窗口自动推算）",
+        operationId = "syncStockIndicatorIncrementalV2",
+        description = "不传 period 时窗口自动推算：锚点是「今天之前的最后一个季度末」，" +
+            "最近 lookbackPeriods 期（默认 2）无条件重刷（最新期在披露期内行数仍在增长），" +
+            "更早的缺口按库内每期行数（< 1000 行视为空壳）自动往前补，" +
+            "遇到连续 2 期都有数据才停，最多补 maxGapPeriods 期（默认 12）。" +
+            "传 period=yyyyMMdd 则只跑这一期（必须是 03-31/06-30/09-30/12-31，其它日期上游返回 0 行）。" +
+            "每期约 20~25 秒；缺口超过上限返回 400 并提示改用 full。" +
+            "表内无任何数据时返回 400，请先用 /sync-stock-indicator/full 做初始全量。" +
+            "其余行为（立即返回 RUNNING 快照、status 轮询、stop 协作式停止、失败不中断）与 full 完全一致"
+    )
+    @PostMapping("/sync-stock-indicator/incremental")
+    fun syncStockIndicatorIncremental(
+        @Parameter(
+            description = "只跑这一期，格式 yyyyMMdd 且必须是季度末（20260331/20260630/20260930/20261231）；" +
+                "传了就忽略 lookbackPeriods / maxGapPeriods",
+            example = "20260930"
+        )
+        @RequestParam("period", required = false) period: String?,
+
+        @Parameter(
+            description = "基础重刷期数（最近 N 期无条件重扫），范围 2~5，不传默认 2；" +
+                "1 期会漏掉上一期补披露，故不允许 —— 只想跑一期请用 period",
+            example = "2"
+        )
+        @RequestParam("lookbackPeriods", required = false) lookbackPeriods: Int?,
+
+        @Parameter(
+            description = "自动往前补的缺口上限期数，默认 12，范围 1~40；超过上限不会截断，而是 400 提示改用 full",
+            example = "12"
+        )
+        @RequestParam("maxGapPeriods", required = false) maxGapPeriods: Int?
+    ): IndicatorFullSyncSnapshot =
+        stockIndicatorFullSyncService.startIncremental(period, lookbackPeriods, maxGapPeriods)
+
+    /**
+     * 单只股票的关键指标定点更新（同步返回，不进后台队列）。
+     *
+     * 为什么单独一个端点而不是塞进 incremental：返回类型根本不同 ——
+     * incremental 是「多期长任务」，必须立即返回快照再去轮询；单股就是一次上游请求
+     * （实测 600519.SH 全历史 197 行 / 104 期、约 0.5 秒），同步返回结果最直观。
+     *
+     * 单股口径允许不带任何期限条件：上游对 `ts_code` 是「这一只的全历史」，
+     * 实测 197 行远低于 12000 行上限，不存在截断风险。
+     *
+     * 落库与全市场走同一张表、同一段 upsert，指标字段集也相同（都是 tushare 默认列），
+     * 所以单股重跑不会把全市场刷出来的值改坏。
+     */
+    @Operation(
+        summary = "单只股票的关键指标定点更新（v2，同步）",
+        operationId = "syncStockIndicatorByStockV2",
+        description = "传 tsCode 只同步这一只股票（可再叠加 period 只同步某一期）。" +
+            "不传 period 时拉该股全历史（实测 600519.SH 197 行 / 104 期，约 0.5 秒）。" +
+            "崩溃/改数据后定点修复用，不占增量窗口、也不推进水位。" +
+            "记账维度是 INDICATOR_STOCK（task_key = tsCode[|期号]），与「一期全市场」的 INDICATOR 分开，" +
+            "不会干扰增量水位判断。与其它同步任务互斥，撞上时返回 409"
+    )
+    @PostMapping("/sync-stock-indicator/stock")
+    fun syncStockIndicatorByStock(
+        @Parameter(description = "股票代码，如 600519.SH（后缀必须大写）", example = "600519.SH")
+        @RequestParam("tsCode") tsCode: String,
+
+        @Parameter(
+            description = "可选，只同步该股的这一期；不传则拉全历史",
+            example = "20260930"
+        )
+        @RequestParam("period", required = false) period: String?
+    ): SyncResult = stockIndicatorSyncService.syncStockIndicator(period = period, tsCode = tsCode)
+
+    /**
      * 请求停止全量逐期同步。
      *
      * **只能协作式停止**：当前这一期（可能正在 HTTP 请求或落库）跑完才退出，最坏多等一期（约 20 秒）。
@@ -185,40 +283,55 @@ class ReptileCallController(
     fun getStockIndicatorFullStatus(): IndicatorFullSyncSnapshot = stockIndicatorFullSyncService.snapshot()
 
     /**
-     * 同步日线行情（v2）到 stock_price_daily_v2。
+     * 同步每日指标（v2）到 stock_price_daily_v2。
      *
      * 入参与 Python 侧 `GET /api/v2/stocks/get-stock-price` 对齐（日期都是 YYYYMMDD）：
      * tsCode / tradeDate / startDate / endDate 全部可选，组合决定口径 ——
-     * 全不传是「最近一个交易日的全市场」（实测 5579 行），这在 tushare 的 daily 接口里是合法的默认行为。
+     * 全不传是「最近一个交易日的全市场」（实测 5580 行），这在 tushare 的 daily_basic 接口里是合法的默认行为。
+     *
+     * **口径变化**：这里同步的是 tushare **daily_basic（每日指标）**，
+     * 只有收盘价 + 换手/量比 + PE/PB/PS/股息率 + 股本/市值，
+     * **不包含开高低收、成交量额**（要 K 线请另接 daily）。
+     * 股本/市值的单位是万股 / 万元，入库保持原值不做换算。
+     *
+     * 一个容易踩的坑：只传 tsCode 不传日期时，上游只返回**最近 1 个交易日**，
+     * 不是全历史；补历史必须同时给 startDate / endDate。
      *
      * 与 v1 的 /api/v1/reptile/sync-stock-price 的区别：
-     * v1 按 6 位 code 拉、带 sh/ 前缀、支持 qfq/hfq 三套复权，返回的是腾讯口径；
-     * v2 按 ts_code 拉、只有不复权价格，表也是独立的 stock_price_daily_v2。
+     * v1 按 6 位 code 拉、带 sh/ 前缀、支持 qfq/hfq 三套复权的腾讯日线；
+     * v2 按 ts_code 拉、只给当日指标，表也是独立的 stock_price_daily_v2。
      *
      * 出参与其它同步接口同一套 SyncResult。
      */
     @Operation(
-        summary = "同步日线行情（v2）",
+        summary = "同步每日指标（v2）",
         operationId = "syncStockPriceV2",
-        description = "调用 Python 服务 /api/v2/stocks/get-stock-price（tushare daily），" +
+        description = "调用 Python 服务 /api/v2/stocks/get-stock-price（tushare daily_basic），" +
             "按 (ts_code, trade_date) 幂等写入 stock_price_daily_v2，返回同步统计。" +
-            "tsCode 不传则按交易日拉全市场；tradeDate 传非交易日上游返回空列表（不报错，saved=0）。" +
-            "只有不复权口径（tushare daily 不提供复权价）；vol 单位是手、amount 单位是千元，均为上游原始口径。" +
+            "内容是收盘价 + 换手率/量比 + PE/PB/PS/股息率 + 股本/市值，" +
+            "**不含开高低收与成交量额**（那是 tushare daily 的口径，不在本表）。" +
+            "tsCode 不传则按交易日拉全市场；只传 tsCode 时上游只给最近 1 个交易日，" +
+            "补历史需同时传 startDate / endDate。" +
+            "tradeDate 传非交易日上游返回空列表（不报错，saved=0）。" +
+            "股本单位是万股、市值单位是万元，入库保持上游原值不做换算。" +
             "skipped = 缺 ts_code / trade_date 的脏行 + 同一 (股票, 交易日) 的重复行。" +
-            "上游单次上限 6000 行，跨多日 × 全市场会被截断（响应里的 truncated），建议按 tradeDate 单日同步"
+            "上游单次上限 6000 行，跨 2 天以上的全市场区间就会截断（响应里的 truncated），建议按 tradeDate 单日同步"
     )
     @PostMapping("/sync-stock-price")
     fun syncStockPrice(
         @Parameter(description = "TS 代码，如 600519.SH；不传则按交易日拉全市场", example = "600519.SH")
         @RequestParam("tsCode", required = false) tsCode: String?,
 
-        @Parameter(description = "交易日，格式 YYYYMMDD；非交易日返回空列表", example = "20261208")
+        @Parameter(description = "交易日，格式 YYYYMMDD；非交易日返回空列表", example = "20261209")
         @RequestParam("tradeDate", required = false) tradeDate: String?,
 
-        @Parameter(description = "开始日期，格式 YYYYMMDD；与 tsCode 搭配取单只股票的一段日线", example = "20260101")
+        @Parameter(
+            description = "开始日期，格式 YYYYMMDD；与 tsCode 搭配取单只股票的一段指标（只传 tsCode 时上游只给最近 1 天）",
+            example = "20260101"
+        )
         @RequestParam("startDate", required = false) startDate: String?,
 
-        @Parameter(description = "结束日期，格式 YYYYMMDD", example = "20261208")
+        @Parameter(description = "结束日期，格式 YYYYMMDD", example = "20261209")
         @RequestParam("endDate", required = false) endDate: String?
     ): SyncResult = stockPriceSyncService.syncStockPrice(tsCode, tradeDate, startDate, endDate)
 
@@ -312,9 +425,156 @@ class ReptileCallController(
     )
 
     /**
+     * 合计同步（v2）：循环 `stock_code_name_v2` 全表，逐股同步股东户数 / 分红送股。
+     *
+     * **为什么是逐股而不是按期拉全市场**：一只股票的股东户数全历史实测只有 108 行、
+     * 分红 90 行，一次请求就能拿全；按报告期拉全市场要 47 次请求、每期数千行，
+     * 还得应对 12000 行截断。那个思路只适用于「一期全市场」的指标接口。
+     *
+     * **耗时**：实测 0.46 秒/单元，5583 只 × 2 类 = 11166 个单元 ≈ 1.5 小时、约 100 万行。
+     * 所以异步执行，启动接口只返回快照，进度靠 /sync-stock-all/status 轮询。
+     *
+     * **断点续跑**：把上一轮快照里的 batchId 原样传回来，账本里已 SUCCESS/EMPTY 的单元
+     * 会被跳过，只补没跑成功的。1.5 小时的任务没有这个能力等于随时可能白跑。
+     */
+    @Operation(
+        summary = "合计同步股东户数与分红送股（v2，异步）",
+        operationId = "syncStockAllV2",
+        description = "循环 stock_code_name_v2 全表，逐股拉取并落库。每只股票两类数据都跑完才进入下一只，" +
+            "所以中途停止时不会出现「所有股票都有一半数据」的偏态。" +
+            "taskTypes 不传默认两类都跑（SHAREHOLDER_TOTAL / SHARE_OUT_BONUS），可用逗号分隔指定顺序；" +
+            "日线行情不在支持范围（1600 万行、约 5 小时，需单独评估）。" +
+            "startDate 是**报告期末**下限（默认 2015-01-01）：tushare 的日期参数语义不一致" +
+            "（股东户数的 start_date 指公告日、分红没有区间参数），所以在落库前本地过滤，不用上游参数。" +
+            "实测 0.46 秒/单元，11166 个单元 ≈ 1.5 小时、约 100 万行；单股失败不中断整轮，失败单元可用同一个 batchId 重跑补齐。"
+    )
+    @PostMapping("/sync-stock-all")
+    fun syncStockAll(
+        @Parameter(
+            description = "任务类型，逗号分隔；默认 SHAREHOLDER_TOTAL,SHARE_OUT_BONUS",
+            example = "SHAREHOLDER_TOTAL,SHARE_OUT_BONUS"
+        )
+        @RequestParam("taskTypes", required = false) taskTypes: List<String>?,
+
+        @Parameter(
+            description = "断点续跑：传上一轮的 batchId，已 SUCCESS/EMPTY 的单元自动跳过；不传新建一批",
+            example = "SHAREHOLDER_TOTAL-20261209-190500-A1B2"
+        )
+        @RequestParam("batchId", required = false) batchId: String?,
+
+        @Parameter(
+            description = "报告期末下限，支持 yyyy-MM-dd 或 yyyyMMdd；不传默认 2015-01-01",
+            example = "2015-01-01"
+        )
+        @RequestParam("startDate", required = false) startDate: String?
+    ): StockAllSyncSnapshot = stockAllSyncService.start(taskTypes, batchId, startDate)
+
+    /**
+     * 请求停止合计同步。
+     *
+     * 协作式：当前这只股票的两类数据跑完才退出（最坏多等两次读超时）。
+     * 不用 Thread.interrupt() 强杀：RestTemplate 阻塞读不一定响应中断，
+     * 强杀更容易留下「库里写了一半、状态显示已停」的不一致。
+     */
+    @Operation(
+        summary = "停止 v2 合计同步",
+        operationId = "stopStockAllV2",
+        description = "置停止标志后立即返回快照（state=STOPPING）。当前这只股票跑完才退出，之后变回 IDLE。" +
+            "已写入的数据保留（幂等 upsert）。未在执行时直接返回 IDLE 快照，不报错"
+    )
+    @PostMapping("/sync-stock-all/stop")
+    fun stopStockAll(): StockAllSyncSnapshot = stockAllSyncService.stop()
+
+    /**
+     * 查询合计同步的进度。
+     *
+     * 只读、无副作用，所以用 GET。start / stop 返回同一个结构，调用方只需一套解析逻辑。
+     */
+    @Operation(
+        summary = "查询 v2 合计同步的进度",
+        operationId = "getStockAllStatusV2",
+        description = "返回当前进度快照。state=IDLE 且 finishedAt 非空表示上一轮已结束，" +
+            "此时各计数保留的是上一轮最终结果（下一次 start 才清零）。" +
+            "totalUnits = 股票数 × 任务类型数；resumedUnits 是断点续跑跳过的单元数。" +
+            "failures 最多保留 200 条，真实失败数看 failedUnits"
+    )
+    @GetMapping("/sync-stock-all/status")
+    fun getStockAllStatus(): StockAllSyncSnapshot = stockAllSyncService.snapshot()
+
+    /**
+     * 增量同步（v2）：按**公告日**从上游补最近的股东户数 / 分红送股。
+     *
+     * 与上面的合计同步是「日常 / 建库」的分工：
+     * - 合计同步循环 5583 只股票、11166 个单元、约 1.5 小时，**只在首次建库或大修时跑**；
+     * - 本接口按公告日拉全市场，一天最多 3 次请求（股东户数 1 次 + 分红公告日 / 实施公告日各 1 次），
+     *   **每个交易日收盘后跑一次，秒级完成**。
+     *
+     * 为什么分红要扫两个通道：tushare dividend 里一行是一个进度，
+     * 「预案」那行的 ann_date 永远停在预案日，后续推进到「实施」只改 imp_ann_date。
+     * 只扫 ann_date 会永久漏掉所有实施数据 —— 而股息率计算恰恰只用「实施」那一行。
+     */
+    @Operation(
+        summary = "增量同步股东户数与分红送股（v2，按公告日，异步）",
+        operationId = "syncStockAllIncrementalV2",
+        description = "按公告日拉全市场，不再循环股票名单：每个交易日跑一次即可。" +
+            "股东户数走 ann_date（单日全市场实测 73 行），分红走 ann_date + imp_ann_date 双通道" +
+            "（单日实测 267 行，含预披露/预案/股东大会通过/实施四个进度）。" +
+            "最近 lookbackDays 天总是重扫（当天盘后新增的公告，下午再跑一次也能抓到）；" +
+            "更早的缺口会自适应往前补，连续 3 天账本都已成功才停，上限 365 天。" +
+            "需要先有一次全量基线，否则 400。" +
+            "记账粒度是「天 × 维度」，task_key 就是 yyyyMMdd，可用 /sync-ledger 按维度回看。" +
+            "一轮通常 3~30 秒，所以不提供停止接口；进度看 /sync-stock-all/incremental/status"
+    )
+    @PostMapping("/sync-stock-all/incremental")
+    fun syncStockAllIncremental(
+        @Parameter(
+            description = "逻辑任务类型，逗号分隔；默认两类都跑",
+            example = "SHAREHOLDER_TOTAL,SHARE_OUT_BONUS"
+        )
+        @RequestParam("taskTypes", required = false) taskTypes: List<String>?,
+
+        @Parameter(
+            description = "基础回看天数（最近 N 天总是重扫），默认 7，范围 1~365",
+            example = "7"
+        )
+        @RequestParam("lookbackDays", required = false) lookbackDays: Int?,
+
+        @Parameter(
+            description = "按季度期数表达回看深度（1 期 ≈ 92 天），与 lookbackDays 取较大者；" +
+                "365 天上限内约 3 期",
+            example = "2"
+        )
+        @RequestParam("lookbackPeriods", required = false) lookbackPeriods: Int?,
+
+        @Parameter(
+            description = "批次 id，仅用于审计；增量续跑不依赖它（跳过逻辑靠账本自动判定）",
+            example = "INCREMENTAL-20261210-101500-A1B2"
+        )
+        @RequestParam("batchId", required = false) batchId: String?
+    ): StockIncrementalSnapshot =
+        stockIncrementalSyncService.start(taskTypes, lookbackDays, lookbackPeriods, batchId)
+
+    /**
+     * 查询增量同步的进度。
+     *
+     * 只读、无副作用用 GET；与 start 返回同一结构。
+     * 增量**刻意没有 stop 端点**：一轮通常 3~30 秒，没人需要中断它；真要中止重启服务即可，
+     * 账本按「天 × 维度」记账，重启后再调一次，已成功的天自动跳过。
+     */
+    @Operation(
+        summary = "查询 v2 增量同步的进度",
+        operationId = "getStockAllIncrementalStatusV2",
+        description = "返回当前进度快照。pendingDates 是待跑天数，extraDays 是因历史缺口被自动补上的天数" +
+            "（0 表示只有例行的最近几天重扫）。state 只有 IDLE / RUNNING 两种（增量不提供停止）。" +
+            "state=IDLE 且 finishedAt 非空表示上一轮已结束，各计数保留上一轮最终结果（下一次 start 才清零）"
+    )
+    @GetMapping("/sync-stock-all/incremental/status")
+    fun getStockAllIncrementalStatus(): StockIncrementalSnapshot = stockIncrementalSyncService.snapshot()
+
+    /**
      * 查询同步账本（stock_sync_ledger_v2）。
      *
-     * 四种同步（关键指标 / 股东户数 / 分红送股 / 日线行情）每执行一次就落一条，
+     * 四种同步（关键指标 / 股东户数 / 分红送股 / 每日指标）每执行一次就落一条，
      * 无论成功失败。失败可追溯不靠内存快照（下次 start 就清空）也不靠日志
      * （本项目只输出到控制台），只靠这张表。
      *

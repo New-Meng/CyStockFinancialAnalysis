@@ -18,7 +18,7 @@ import org.springframework.stereotype.Component
 import org.springframework.web.client.RestTemplate
 
 /**
- * Python 服务 **v2** 接口的 HTTP 客户端（股票列表 / 关键指标 / 日线行情 / 股东户数 / 分红送股）。
+ * Python 服务 **v2** 接口的 HTTP 客户端（股票列表 / 关键指标 / 每日指标 / 股东户数 / 分红送股）。
  *
  * 为什么继承 v1 的 [V1AkshareClient] 而不是另写一个：v2 与 v1 是同一台服务、同一个响应外壳
  * （`{code,msg,data}`，成功码 0）、同一套错误语义（上游 400 = 入参问题，其余 = 502）。
@@ -105,13 +105,17 @@ class AkshareClient(
         period: String? = null,
         startDate: String? = null,
         endDate: String? = null,
-        annDate: String? = null
+        annDate: String? = null,
+        tsCode: String? = null
     ): AkshareStockIndicatorData {
         val params = LinkedHashMap<String, Any?>()
         period?.let { params["period"] = it }
         startDate?.let { params["start_date"] = it }
         endDate?.let { params["end_date"] = it }
         annDate?.let { params["ann_date"] = it }
+        // 单股口径：传了它就可以不带期限条件（单只股票全历史也就一两百行，
+        // 实测 600519.SH 全历史 197 行 / 104 期，远低于 12000 行上限，不存在截断风险）
+        tsCode?.let { params["ts_code"] = it }
 
         val body = fetch(
             path = STOCK_INDICATOR_PATH,
@@ -123,22 +127,24 @@ class AkshareClient(
     }
 
     /**
-     * v2 日线行情（tushare daily），一行 = 一只股票的一个交易日。
+     * v2 每日指标（tushare daily_basic），一行 = 一只股票的一个交易日。
      *
      * 对应 Python 侧 `GET /api/v2/stocks/get-stock-price`，参数原样透传（都是 YYYYMMDD 文本）：
-     * - 全不传：最近一个交易日的全市场（实测 5579 行）
+     * - 全不传：最近一个交易日的全市场（实测 5580 行）
      * - tradeDate：指定交易日的全市场
-     * - tsCode：单只股票最近一个交易日；叠 startDate/endDate 则是一段日线
+     * - tsCode：**只返回该股最近 1 个交易日**（daily_basic 不返回全历史），
+     *   叠 startDate/endDate 才是一段指标序列
+     *
+     * 拿到的是收盘价 + 换手/量比 + PE/PB/PS/股息率 + 股本/市值，
+     * **不是** 日线的开高低收与成交量额（那是 tushare daily 的事）。
      *
      * **方法名为什么不叫 getStockPrice**：父类已有
      * `getStockPrice(symbol: String, startDate, endDate, adjust)`，
      * Kotlin 的 nullability 不参与 JVM 签名，两个都是 (String,String,String,String)，
-     * 同名会直接「platform declaration clash」。这里按上游表名 `daily` 命名，
+     * 同名会直接「platform declaration clash」。这里按上游表名 `daily_basic` 命名，
      * 与 getStockBasicList 的处理一致（那里是为了避开父类同名方法）。
-     *
-     * 刻意不开放 fields / adjust：daily 只有不复权口径，v1 的 qfq/hfq 在 v2 不存在。
      */
-    fun getStockPriceDaily(
+    fun getStockPriceDailyBasic(
         tsCode: String?,
         tradeDate: String?,
         startDate: String?,
@@ -154,9 +160,9 @@ class AkshareClient(
             path = STOCK_PRICE_PATH,
             params = params,
             type = object : ParameterizedTypeReference<AkshareStockPriceResponse>() {},
-            label = "日线行情(v2)"
+            label = "每日指标(v2)"
         )
-        return body.data ?: throw BizException.upstreamError("日线行情(v2)获取失败，请稍后重试")
+        return body.data ?: throw BizException.upstreamError("每日指标(v2)获取失败，请稍后重试")
     }
 
     /**
@@ -236,7 +242,7 @@ class AkshareClient(
         /** v2 财务关键指标路径（tushare fina_indicator） */
         const val STOCK_INDICATOR_PATH = "/api/v2/stocks/stock-data-single"
 
-        /** v2 日线行情路径（tushare daily，不复权） */
+        /** v2 每日指标路径（tushare daily_basic：收盘价 + 估值/换手/股本市值） */
         const val STOCK_PRICE_PATH = "/api/v2/stocks/get-stock-price"
 
         /** v2 历史股东户数路径（tushare stk_holdernumber） */

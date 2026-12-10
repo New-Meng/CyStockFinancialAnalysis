@@ -23,6 +23,25 @@ data class IndicatorPeriodFailure(
 )
 
 /**
+ * 关键指标(v2)表里「某一期已入库多少行」。
+ *
+ * 增量窗口算法用它识别**空壳期**：账本说这一期成功过、但库里只有几十行甚至 0 行
+ * （典型成因：当时上游截断、或落库中途被打断），这种期不能算「已覆盖」，
+ * 否则缺口会被永久固化 —— 账本上有记录、库里却没数据，是最难发现的一种残缺。
+ *
+ * 刻意**不用 data class + 构造器映射**：Kotlin 的 `Long` 在字节码里是原始类型 `J`，
+ * 而 MyBatis 反射找的是 `<init>(LocalDate, Long)`（装箱），必然 NoSuchMethodException。
+ * 用可变属性 + 无参构造，让 MyBatis 走 setter，绕开签名不匹配。
+ */
+data class IndicatorPeriodStat(
+    @get:Schema(description = "报告期", example = "2026-09-30")
+    var endDate: java.time.LocalDate? = null,
+
+    @get:Schema(description = "该期已入库行数（约等于当期股票数）", example = "5600")
+    var rowCount: Long = 0
+)
+
+/**
  * 关键指标(v2)全量同步的实时快照（full / stop / status 三个接口的统一响应体）。
  *
  * 三条路径都返回同一个结构，调用方只需要一套解析逻辑 —— 与 v1 的 StockBatchRunSnapshot 同构。
@@ -59,6 +78,30 @@ data class IndicatorFullSyncSnapshot(
 
     @get:Schema(description = "本期区间内的报告期总数（季度末 03-31/06-30/09-30/12-31）", example = "47")
     val totalPeriods: Int = 0,
+
+    @get:Schema(
+        description = "本轮窗口是怎么定出来的：FULL=日期区间（全量接口）/ PERIOD=手工指定单期 / AUTO=账本水位自动推算",
+        example = "AUTO"
+    )
+    val mode: String? = null,
+
+    @get:Schema(
+        description = "本轮里「无条件重刷」的期数。最新几期在披露期内行数仍在增长，会计入这里",
+        example = "2"
+    )
+    val basePeriods: Int = 0,
+
+    @get:Schema(
+        description = "本轮里「因为库里有缺口而往前补跑」的期数；= totalPeriods - basePeriods（不小于 0）",
+        example = "4"
+    )
+    val gapPeriods: Int = 0,
+
+    @get:Schema(
+        description = "水位：库内已确认覆盖到的最新一期（本轮从它的下一期开始跑）。null 表示还没有任何已覆盖的期",
+        example = "20260630"
+    )
+    val watermarkPeriod: String? = null,
 
     @get:Schema(description = "已处理期数（含成功、空数据、失败）", example = "12")
     val donePeriods: Int = 0,

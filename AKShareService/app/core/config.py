@@ -24,7 +24,7 @@ class Settings(BaseSettings):
     reload: bool = False
     log_level: str = "info"
     # tushare Pro 接口 token，从 .env 读取（TUSHARE_TOKEN）
-    tushare_token: str = "TUSHARE_TOKEN"
+    tushare_token: str = "token"
 
 
 settings = Settings()

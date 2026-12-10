@@ -459,7 +459,12 @@ CREATE TABLE IF NOT EXISTS `stock_financial_indicator_v2`
     `updated_at`  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ts_code_end_date` (`ts_code`, `end_date`),
-    KEY `idx_end_date` (`end_date`)
+    KEY `idx_end_date` (`end_date`),
+    -- 选股用：uk 是 (ts_code, end_date)，只按期限筛时用不上它；
+    -- idx_end_date 里只有 (end_date, id)，扫出来还得逐行回 pk 取 ts_code 和指标列。
+    -- (end_date, ts_code) 让「某一期全市场」这个入口能只读索引就拿到 ts_code 集合，
+    -- 且天然按 ts_code 有序，省掉 ORDER BY ts_code 的 filesort。
+    KEY `idx_end_ts` (`end_date`, `ts_code`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='财务关键指标 v2（tushare 宽表，一期一行）';
 
@@ -481,37 +486,43 @@ CREATE TABLE IF NOT EXISTS `stock_financial_indicator_v2`
 -- ============================================================================
 
 
--- 日线行情（tushare daily，不复权口径）
+-- 每日指标（tushare daily_basic）
 -- 幂等键 (ts_code, trade_date)：一只股票一个交易日只有一行。
--- 不建 adjust 列是刻意的：tushare daily 只给不复权价格，v1 的 qfq/hfq 三桶口径在这里不存在，
--- 加一列恒为 '' 的 adjust 只会让唯一索引多一列无用字段。
--- 列名与 tushare 原生字段一一对应（open/high/low/close/pre_close/change/pct_chg/vol/amount），
--- 便于和上游报文逐列对照；`change` 是 MySQL 关键字，SQL 里需反引号。
--- vol 单位是手、amount 单位是千元（tushare 原始口径），落库不做换算 —— 换算了就再也对不回上游。
+-- 这张表**不是 K 线表**：daily_basic 只给收盘价 + 换手/量比 + PE/PB/PS/股息率 + 股本市值，
+-- 没有开高低收、没有成交量额。要 K 线请另建 daily 表，两者不要混在一张表里。
+-- 不建 adjust 列是刻意的：daily_basic 的 close 只有当日（不复权）口径。
+-- 列名与 tushare 原生字段一一对应，便于和上游报文逐列对照；`close` 是 MySQL 关键字，SQL 里需反引号。
+-- 单位保持上游原值：total_share/float_share/free_share 是**万股**，total_mv/circ_mv 是**万元**，
+-- turnover_rate/dv_ratio 等是百分数（%）—— 落库不做换算，换算了就再也对不回上游。
 CREATE TABLE IF NOT EXISTS `stock_price_daily_v2`
 (
-    `id`         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
-    `ts_code`    VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
-    `trade_date` DATE            NOT NULL COMMENT '交易日',
-    `open`       DECIMAL(20, 4)           DEFAULT NULL COMMENT '开盘价（元）',
-    `high`       DECIMAL(20, 4)           DEFAULT NULL COMMENT '最高价（元）',
-    `low`        DECIMAL(20, 4)           DEFAULT NULL COMMENT '最低价（元）',
-    `close`      DECIMAL(20, 4)           DEFAULT NULL COMMENT '收盘价（元）',
-    `pre_close`  DECIMAL(20, 4)           DEFAULT NULL COMMENT '昨收价（除权价，元）',
-    `change`     DECIMAL(20, 4)           DEFAULT NULL COMMENT '涨跌额（元）',
-    `pct_chg`    DECIMAL(20, 4)           DEFAULT NULL COMMENT '涨跌幅（%），基于除权后昨收',
-    `vol`        DECIMAL(24, 4)           DEFAULT NULL COMMENT '成交量（手，不含盘后）',
-    `amount`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '成交额（千元，不含盘后）',
-    `ah_vol`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '盘后成交量（手），默认不返回',
-    `ah_amount`  DECIMAL(24, 4)           DEFAULT NULL COMMENT '盘后成交额（千元），默认不返回',
-    `created_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    `updated_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`         VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `trade_date`      DATE            NOT NULL COMMENT '交易日',
+    `close`           DECIMAL(20, 4)           DEFAULT NULL COMMENT '当日收盘价（元）',
+    `turnover_rate`   DECIMAL(20, 4)           DEFAULT NULL COMMENT '换手率（%）：成交量/无限售流通股数',
+    `turnover_rate_f` DECIMAL(20, 4)           DEFAULT NULL COMMENT '换手率（%，自由流通股）',
+    `volume_ratio`    DECIMAL(20, 4)           DEFAULT NULL COMMENT '量比（VOL/MA）',
+    `pe`              DECIMAL(20, 4)           DEFAULT NULL COMMENT '市盈率（总市值/净利润），亏损为 NULL',
+    `pe_ttm`          DECIMAL(20, 4)           DEFAULT NULL COMMENT '市盈率 TTM，亏损为 NULL',
+    `pb`              DECIMAL(20, 4)           DEFAULT NULL COMMENT '市净率（总市值/(净资产-其他权益工具)）',
+    `ps`              DECIMAL(20, 4)           DEFAULT NULL COMMENT '市销率（总市值/营业收入，最新年报）',
+    `ps_ttm`          DECIMAL(20, 4)           DEFAULT NULL COMMENT '市销率 TTM',
+    `dv_ratio`        DECIMAL(20, 4)           DEFAULT NULL COMMENT '股息率（%），除息日在去年期间的派现',
+    `dv_ttm`          DECIMAL(20, 4)           DEFAULT NULL COMMENT '股息率 TTM（%），近 12 个月派现',
+    `total_share`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '总股本（万股）',
+    `float_share`     DECIMAL(24, 4)           DEFAULT NULL COMMENT '流通股本（万股）',
+    `free_share`      DECIMAL(24, 4)           DEFAULT NULL COMMENT '自由流通股本（万股）',
+    `total_mv`        DECIMAL(24, 4)           DEFAULT NULL COMMENT '总市值（万元）',
+    `circ_mv`         DECIMAL(24, 4)           DEFAULT NULL COMMENT '流通市值（万元）',
+    `created_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ts_code_trade_date` (`ts_code`, `trade_date`),
     -- 按交易日拉全市场（"某天所有股票"）时的入口；按股票查区间走上面的唯一索引最左前缀
     KEY `idx_trade_date` (`trade_date`)
 ) ENGINE = InnoDB
-  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='日线行情 v2（tushare daily，不复权）';
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='每日指标 v2（tushare daily_basic）';
 
 
 -- 历史股东户数（tushare stk_holdernumber）
@@ -531,7 +542,10 @@ CREATE TABLE IF NOT EXISTS `stock_shareholder_total_v2`
     PRIMARY KEY (`id`),
     UNIQUE KEY `uk_ts_code_end_date` (`ts_code`, `end_date`),
     -- 「某个报告期全市场股东户数」是最常见的横向对比查询
-    KEY `idx_end_date` (`end_date`)
+    KEY `idx_end_date` (`end_date`),
+    -- 选股用：uk 里不含 holder_num，查「某期全市场股东户数」要回表；
+    -- 带上 holder_num 之后，单期横向对比 / 排序 / 阈值过滤都能只读索引完成。
+    KEY `idx_end_ts_holder` (`end_date`, `ts_code`, `holder_num`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='历史股东户数 v2（tushare stk_holdernumber）';
 
@@ -574,7 +588,11 @@ CREATE TABLE IF NOT EXISTS `stock_share_out_bonus_v2`
     UNIQUE KEY `uk_ts_code_end_proc` (`ts_code`, `end_date`, `div_proc`),
     -- 「某天除权除息的所有股票」：算股息率、校正前复权价格都要按 ex_date 反查
     KEY `idx_ex_date` (`ex_date`),
-    KEY `idx_ts_code_ex_date` (`ts_code`, `ex_date`)
+    KEY `idx_ts_code_ex_date` (`ts_code`, `ex_date`),
+    -- 选股用：uk 首列是 ts_code，`WHERE div_proc='实施' AND end_date>=?`（按分红年度筛）
+    -- 用不上任何现有索引，只能全表扫。div_proc 打头让「只看最终方案」先命中，
+    -- 第二列 ex_date 再收窄除权日区间 —— 股息率计算走的正是这个组合。
+    KEY `idx_proc_ex` (`div_proc`, `ex_date`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='分红送股 v2（tushare dividend）';
 
@@ -623,3 +641,53 @@ CREATE TABLE IF NOT EXISTS `stock_sync_ledger_v2`
     KEY `idx_batch` (`batch_id`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='v2 同步账本（逐次执行流水）';
+
+
+-- ============================================================================
+-- 选股补索引（幂等，可反复执行）
+--
+-- 为什么单独一段 ALTER 而不是只改上面的 CREATE TABLE：
+-- CREATE TABLE IF NOT EXISTS 对已存在的表是空操作，光改建表语句不会给已有库补索引。
+-- MySQL 8 没有 ADD INDEX IF NOT EXISTS（那是 MariaDB 的语法），
+-- 所以先用 information_schema 探一下，没有才 ADD。
+--
+-- 三个索引都不是给同步用的（同步全靠各表的幂等键），是给「选股」用的：
+--   idx_end_ts         (end_date, ts_code)                 单期全市场扫完直接拿 ts_code，不回表、不 filesort
+--   idx_end_ts_holder  (end_date, ts_code, holder_num)     单期股东户数横向对比纯索引完成
+--   idx_proc_ex        (div_proc, ex_date)                 按「实施 + 除权日区间」筛分红不再全表扫
+--
+-- 代价是写入：每期 5000+ 行 upsert 时，多一个二级索引就多一次索引维护。
+-- 实测建表阶段为空表，所以现在补是零成本；数据铺满之后再补要等重建索引。
+--
+-- 如果客户端不支持 DELIMITER（部分图形工具会报错），直接手工执行这三句即可：
+--   ALTER TABLE stock_financial_indicator_v2 ADD KEY idx_end_ts (`end_date`, `ts_code`);
+--   ALTER TABLE stock_shareholder_total_v2  ADD KEY idx_end_ts_holder (`end_date`, `ts_code`, `holder_num`);
+--   ALTER TABLE stock_share_out_bonus_v2    ADD KEY idx_proc_ex (`div_proc`, `ex_date`);
+-- 重复执行会报 1061 Duplicate key name，忽略即可。
+-- ============================================================================
+DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;
+
+DELIMITER $$
+
+CREATE PROCEDURE `sp_add_index_if_absent`(
+    IN p_table VARCHAR(64), IN p_index VARCHAR(64), IN p_cols VARCHAR(255))
+BEGIN
+    IF NOT EXISTS (SELECT 1
+                   FROM information_schema.STATISTICS
+                   WHERE TABLE_SCHEMA = DATABASE()
+                     AND TABLE_NAME = p_table
+                     AND INDEX_NAME = p_index) THEN
+        SET @ddl = CONCAT('ALTER TABLE `', p_table, '` ADD KEY `', p_index, '` (', p_cols, ')');
+        PREPARE stmt FROM @ddl;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+    END IF;
+END$$
+
+DELIMITER ;
+
+CALL `sp_add_index_if_absent`('stock_financial_indicator_v2', 'idx_end_ts',        '`end_date`, `ts_code`');
+CALL `sp_add_index_if_absent`('stock_shareholder_total_v2',   'idx_end_ts_holder', '`end_date`, `ts_code`, `holder_num`');
+CALL `sp_add_index_if_absent`('stock_share_out_bonus_v2',     'idx_proc_ex',       '`div_proc`, `ex_date`');
+
+DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;

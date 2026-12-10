@@ -108,4 +108,25 @@
         ORDER BY id
     </select>
 
+    <!--
+      增量同步的水位查询：某几个维度在 [fromKey, toKey] 这个期号区间里已经扫过哪些天。
+      刻意不带 batch_id 条件：数据是否已入库与哪一轮跑无关。
+      task_key 对增量维度是定长 8 位日期，字典序 = 时间序，所以 BETWEEN 可以直接用。
+    -->
+    <select id="selectByTypesAndKeyRange" resultMap="ledgerMap">
+        SELECT id, batch_id, task_type, task_key, status, attempts,
+               total_rows, saved_rows, skipped_rows, error_msg,
+               started_at, finished_at, cost_ms
+        FROM stock_sync_ledger_v2
+        WHERE task_type IN
+        <foreach collection="taskTypes" item="t" open="(" separator="," close=")">
+            #{t}
+        </foreach>
+          AND task_key BETWEEN #{fromKey} AND #{toKey}
+          AND status IN
+        <foreach collection="statuses" item="s" open="(" separator="," close=")">
+            #{s}
+        </foreach>
+    </select>
+
 </mapper>

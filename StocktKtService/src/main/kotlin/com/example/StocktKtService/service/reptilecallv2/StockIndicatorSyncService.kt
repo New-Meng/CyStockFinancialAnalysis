@@ -72,18 +72,24 @@ class StockIndicatorSyncService(
         period: String? = null,
         startDate: String? = null,
         endDate: String? = null,
-        annDate: String? = null
+        annDate: String? = null,
+        tsCode: String? = null
     ): SyncResult {
         val reqPeriod = requireCompactDate(period, "period")
         val reqStartDate = requireCompactDate(startDate, "startDate")
         val reqEndDate = requireCompactDate(endDate, "endDate")
         val reqAnnDate = requireCompactDate(annDate, "annDate")
+        // 校验在这里再做一次（controller 也校过）：本方法也被 service 内部直调，
+        // 不能假设调用方一定走过 HTTP 层的那道校验
+        val reqTsCode = TsCode.require(tsCode)
 
-        // 上游没有「按股票查」的入口了，不给期限条件就会拉回一大段历史并被 12000 行截断，
-        // 宁可在这里 400，也不要返回一份看起来正常、实际缺失一大半的数据。
-        if (listOfNotNull(reqPeriod, reqStartDate, reqEndDate, reqAnnDate).isEmpty()) {
+        // 两种口径：
+        // · 不传 tsCode —— 「一个期限 × 全市场」，必须给期限条件，否则会拉回一大段历史被 12000 行截断；
+        // · 传 tsCode —— 只拉这一只股票，可以不带任何期限条件（实测全历史 197 行 / 104 期）。
+        if (reqTsCode == null && listOfNotNull(reqPeriod, reqStartDate, reqEndDate, reqAnnDate).isEmpty()) {
             throw BizException.badRequest(
-                "至少需要一个期限条件：period（推荐，如 20250930），或 annDate，或 startDate + endDate"
+                "至少需要一个期限条件：period（推荐，如 20250930），或 annDate，或 startDate + endDate；" +
+                    "或者传 tsCode 只同步单只股票（如 600519.SH）"
             )
         }
 
@@ -97,13 +103,16 @@ class StockIndicatorSyncService(
         }
         try {
             // 记账 + 502 重试一次都在这层：单期接口与全量循环共用同一套语义。
-            // 期号优先用 period；只传区间/公告日时，把非空条件拼起来当键。
-            return ledger.record(
-                taskType = SyncLedgerTaskType.INDICATOR,
-                batchId = null,
-                taskKey = reqPeriod ?: SyncLedgerService.keyOf(reqStartDate, reqEndDate, reqAnnDate)
-            ) {
-                fetchAndSave(reqPeriod, reqStartDate, reqEndDate, reqAnnDate)
+            // 单股走独立维度（task_key = tsCode[|期号]），不与「一期全市场」混在同一个 task_type 里，
+            // 否则增量水位查询「这一期全市场跑过没有」会命中单股的记录。
+            val taskType = if (reqTsCode != null) SyncLedgerTaskType.INDICATOR_STOCK else SyncLedgerTaskType.INDICATOR
+            val taskKey = if (reqTsCode != null) {
+                SyncLedgerService.keyOf(reqTsCode, reqPeriod, reqStartDate, reqEndDate, reqAnnDate)
+            } else {
+                reqPeriod ?: SyncLedgerService.keyOf(reqStartDate, reqEndDate, reqAnnDate)
+            }
+            return ledger.record(taskType = taskType, batchId = null, taskKey = taskKey) {
+                fetchAndSave(reqPeriod, reqStartDate, reqEndDate, reqAnnDate, reqTsCode)
             }
         } finally {
             release()
@@ -151,25 +160,32 @@ class StockIndicatorSyncService(
     }
 
     /**
-     * 拉一期 → 整形 → 落库。所有实际动作都在这里，调用方负责入参校验和加锁。
+     * 拉一批 → 整形 → 落库。所有实际动作都在这里，调用方负责入参校验和加锁。
+     *
+     * @param reqTsCode 非空表示「单股口径」：只拉这一只股票，期限条件可全部为 null。
+     *                  落库走同一张表、同一段 SQL —— 单股返回的字段集与全市场一致（都是 tushare 默认列），
+     *                  不存在「单股写不全」的问题。
      */
     private fun fetchAndSave(
         reqPeriod: String?,
         reqStartDate: String?,
         reqEndDate: String?,
-        reqAnnDate: String?
+        reqAnnDate: String?,
+        reqTsCode: String? = null
     ): SyncResult {
         val start = System.currentTimeMillis()
+        // 日志里的「范围」标签：单股优先显示股票代码，其余按「期号 / 区间」退化
+        val scope = reqTsCode ?: reqPeriod ?: "$reqStartDate~$reqEndDate"
 
         // 1) 拉取：日期与字段原样接收，不做整形
-        val data = akshareClient.getStockIndicator(reqPeriod, reqStartDate, reqEndDate, reqAnnDate)
+        val data = akshareClient.getStockIndicator(reqPeriod, reqStartDate, reqEndDate, reqAnnDate, reqTsCode)
         val raw = data.items ?: emptyList()
 
         // 触顶说明上游可能截断了数据（跨多期查询时尤甚），落库前先留个明确痕迹
         if (data.truncated == true) {
             log.warn(
-                "上游返回触及单次上限 12000 行，数据可能不完整 period={} 请改成按单期同步",
-                reqPeriod ?: "$reqStartDate~$reqEndDate"
+                "上游返回触及单次上限 12000 行，数据可能不完整 scope={} 请改成按单期同步",
+                scope
             )
         }
 
@@ -359,14 +375,14 @@ class StockIndicatorSyncService(
 
         val stockCount = rows.mapTo(HashSet()) { it.tsCode }.size
         log.info(
-            "关键指标(v2)整形完成 period={} raw={} 可入库={} 跳过={} 股票数={}",
-            reqPeriod ?: "$reqStartDate~$reqEndDate",
+            "关键指标(v2)整形完成 scope={} raw={} 可入库={} 跳过={} 股票数={}",
+            scope,
             raw.size, rows.size, raw.size - rows.size, stockCount
         )
 
         // 3) 空数据保护：上游抽风返回空时直接返回，绝不往下走
         if (rows.isEmpty()) {
-            log.warn("上游返回空关键指标(v2)，跳过落库 period={} raw={}", reqPeriod, raw.size)
+            log.warn("上游返回空关键指标(v2)，跳过落库 scope={} raw={}", scope, raw.size)
             return SyncResult(
                 total = raw.size,
                 saved = 0,
@@ -389,8 +405,8 @@ class StockIndicatorSyncService(
         // affected 只适合放日志：MySQL 对 ON DUPLICATE KEY UPDATE 的计数是
         // 新增 1 / 更新 2 / 值未变 0，不能当「写入条数」用。
         log.info(
-            "关键指标(v2)落库完成 period={} total={} saved={} skipped={} 股票数={} batches={} affected={} table_rows={} cost={}ms",
-            reqPeriod ?: "$reqStartDate~$reqEndDate", raw.size, rows.size, raw.size - rows.size,
+            "关键指标(v2)落库完成 scope={} total={} saved={} skipped={} 股票数={} batches={} affected={} table_rows={} cost={}ms",
+            scope, raw.size, rows.size, raw.size - rows.size,
             stockCount, batches.size, affected, mapper.countAll(), cost
         )
         return SyncResult(

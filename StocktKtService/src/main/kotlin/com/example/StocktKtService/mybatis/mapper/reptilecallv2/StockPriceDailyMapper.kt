@@ -9,8 +9,8 @@ import org.apache.ibatis.annotations.Param
  *
  * 与 v1 的 `reptilecall.StockPriceDailyMapper` **类短名相同、包不同**：
  * 两张表的键不同（v1 是 code + trade_date + adjust，v2 是 ts_code + trade_date），
- * 列集合也不同（v1 有 turnover/volume，v2 有 pre_close/pct_chg/ah_vol…），
- * 混在一个 XML 里只会让两边都难改。
+ * 列集合也不同（v1 是腾讯口径的 turnover/volume，v2 是 tushare daily_basic 的
+ * turnover_rate/pe/pb/dv_ratio/total_mv…），混在一个 XML 里只会让两边都难改。
  *
  * bean 名由 MyBatisMapperConfig 统一换成全限定名，同短名不会互相覆盖，这里不用处理。
  *
@@ -24,8 +24,8 @@ interface StockPriceDailyMapper {
     /**
      * 批量插入或更新，依赖表上的唯一索引 uk_ts_code_trade_date。
      *
-     * 同一 (ts_code, trade_date) 已存在时覆盖价格列，不产生新行，
-     * 所以同一段日线可以反复同步。
+     * 同一 (ts_code, trade_date) 已存在时覆盖指标列，不产生新行，
+     * 所以同一段区间可以反复同步。
      *
      * @param list 单批数据，调用方负责分批（500 条一批），避免 SQL 过长
      * @return 受影响行数：MySQL 对 ON DUPLICATE KEY UPDATE 的计数是

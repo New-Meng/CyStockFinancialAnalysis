@@ -9,7 +9,7 @@ import java.time.format.DateTimeParseException
  * v2 同步接口共用的入参校验/转换工具。
  *
  * 为什么单独抽一个文件而不是各 service 里各写一份：
- * 日线、股东户数、分红送股三个接口的日期入参规则完全一样（YYYYMMDD 定长纯数字），
+ * 每日指标、股东户数、分红送股三个接口的日期入参规则完全一样（YYYYMMDD 定长纯数字），
  * 复制三份的话，将来「要不要也支持 yyyy-MM-dd」这类改动会漏改其中一两个。
  *
  * 与 [StockIndicatorSyncService] 里那两个 private 方法的关系：功能等价，但那边是历史实现，

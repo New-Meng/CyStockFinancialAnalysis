@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from app.providers.tushare.client import (
-    DAILY_ROW_LIMIT,
+    DAILY_BASIC_ROW_LIMIT,
     DIVIDEND_ROW_LIMIT,
     FINA_INDICATOR_ROW_LIMIT,
     STOCK_HOLDER_NUMBER_ROW_LIMIT,
-    DailyParams,
+    DailyBasicParams,
     DividendParams,
     FinaIndicatorParams,
     HolderNumberParams,
@@ -184,7 +184,7 @@ class StockServiceV2:
         if start_date and end_date and start_date > end_date:
             raise InvalidQueryError("start_date 不能晚于 end_date")
 
-    # 获取日线行情（tushare daily）
+    # 获取每日指标（tushare daily_basic）
     def get_stock_price(
         self,
         ts_code: str | None = None,
@@ -192,27 +192,29 @@ class StockServiceV2:
         start_date: str | None = None,
         end_date: str | None = None,
     ) -> StockPriceData:
-        """获取日线行情（一行 = 一只股票的一个交易日）。
+        """获取每日指标（一行 = 一只股票的一个交易日）。
+
+        每日指标 = 收盘价 + 换手率/量比 + PE/PB/PS/股息率 + 股本/市值（单位万股、万元）。
 
         参数组合由调用方决定，四种典型用法：
-          - 全不传：tushare 返回**最近一个交易日 × 全市场**（实测 5579 行），用于同步当日行情；
+          - 全不传：tushare 返回**最近一个交易日 × 全市场**（实测 5580 行），用于同步当日数据；
           - `trade_date`：某交易日全市场（非交易日返回空表，不报错）；
-          - `ts_code`：单只股票的最近一个交易日；
-          - `ts_code` + 区间：单只股票的一段日线。
+          - `ts_code`：**只返回该股最近 1 个交易日**（daily_basic 不给全历史，要历史必须带区间）；
+          - `ts_code` + 区间：单只股票的一段每日指标。
         所以这里只拦「开始日期晚于结束日期」这种明显写错的参数，不强制要求必填条件。
         """
         # YYYYMMDD 定长纯数字，字典序即时间序，直接比字符串即可
         if start_date and end_date and start_date > end_date:
             raise InvalidQueryError("start_date 不能晚于 end_date")
 
-        params = DailyParams(
+        params = DailyBasicParams(
             ts_code=ts_code,
             trade_date=trade_date,
             start_date=start_date,
             end_date=end_date,
         )
         try:
-            df = self._client.fetch_daily(params)
+            df = self._client.fetch_daily_basic(params)
         except TuShareClientError as exc:
             raise StockDataUnavailableError(str(exc)) from exc
 
@@ -221,7 +223,7 @@ class StockServiceV2:
         return StockPriceData(
             items=dataframe_to_records(df),
             total=total,
-            truncated=total >= DAILY_ROW_LIMIT,
+            truncated=total >= DAILY_BASIC_ROW_LIMIT,
         )
 
     # 获取历史股东人数（tushare stk_holdernumber）

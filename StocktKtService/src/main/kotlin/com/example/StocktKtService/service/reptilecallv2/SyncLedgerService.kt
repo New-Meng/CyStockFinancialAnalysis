@@ -16,7 +16,7 @@ import java.util.concurrent.ThreadLocalRandom
 /**
  * v2 同步的**账本 + 重试**统一模板。
  *
- * 四个同步链路（关键指标、股东户数、分红送股、日线行情）都走 [record]，
+ * 四个同步链路（关键指标、股东户数、分红送股、每日指标）都走 [record]，
  * 新增任务只需要：在 [SyncLedgerTaskType] 加一个枚举项、在 service 里包一层 [record]。
  * 不需要改 DDL、mapper、controller —— 这是「方便扩展」的全部成本。
  *
@@ -231,7 +231,7 @@ class SyncLedgerService(private val mapper: StockSyncLedgerMapper) {
         /**
          * 期号拼接工具：把入参里非空的部分按 `|` 拼起来。
          *
-         * 例：日线的 (tsCode, tradeDate, startDate, endDate) → `600519.SH|20261201|20261208`
+         * 例：每日指标的 (tsCode, tradeDate, startDate, endDate) → `600519.SH|20261201|20261208`
          * 为什么不各自拼：四个 service 各写一遍一定会出现分隔符不一致（有人用 `_` 有人用 `-`），
          * 到时候按期号查库就得试好几种写法。
          */

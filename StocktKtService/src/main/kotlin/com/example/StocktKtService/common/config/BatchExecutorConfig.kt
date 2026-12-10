@@ -62,8 +62,61 @@ class BatchExecutorConfig {
         initialize()
     }
 
+    /**
+     * v2 合计同步专用：循环 `stock_code_name_v2` 全表，逐股拉股东户数 / 分红送股。
+     *
+     * 又开一个池而不是复用的理由，和上面两个不共用是同一件事：
+     * 这一轮实测要跑约 1.5 小时（5583 只 × 2 类 = 11166 个单元，0.46s/单元）。
+     * 如果借指标那个池，指标全量在跑时这里会被 AbortPolicy 直接拒绝，
+     * 或者排一个多小时才能开始 —— 两种都很难向调用方解释。
+     *
+     * 仍然是单线程 + 队列 1 + AbortPolicy：上游是爬虫，并发只会更容易被限流，
+     * 而且这里本来就没什么可并行的（瓶颈在等上游返回）。
+     */
+    @Bean(name = [STOCK_ALL_EXECUTOR])
+    fun stockAllExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
+        corePoolSize = 1
+        maxPoolSize = 1
+        queueCapacity = 1
+        setThreadNamePrefix("stock-all-")
+        setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
+
+        // 停机时让「当前这一只股票」跑完，最坏多等一次读超时（20s）。
+        // 被硬中断也无害：断点续跑靠账本，下次传同一个 batchId 就从没成功的继续。
+        setWaitForTasksToCompleteOnShutdown(true)
+        setAwaitTerminationSeconds(30)
+        initialize()
+    }
+
+    /**
+     * v2 增量同步（按公告日）专用。
+     *
+     * 为什么不和合计同步共用：增量是「每天跑一次、10 秒级」的高频任务，
+     * 合计同步一跑就是 1.5 小时。共用的话，增量提交进来会被 AbortPolicy 直接拒绝，
+     * 或者排在合计同步后面等一个多小时 —— 而增量恰恰是「合计同步在跑」时最该能跑的那个
+     * （补当天的公告不该被历史回填挡住）。
+     *
+     * 单线程 + 队列 1 + AbortPolicy 与其它池一致：上游是爬虫，并发只会更容易被限流。
+     */
+    @Bean(name = [STOCK_INCREMENTAL_EXECUTOR])
+    fun stockIncrementalExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
+        corePoolSize = 1
+        maxPoolSize = 1
+        queueCapacity = 1
+        setThreadNamePrefix("stock-incremental-")
+        setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
+
+        // 停机时让当前「日期 × 维度」跑完，最坏多等一次读超时（20s）。
+        // 被硬中断也无害：账本按天记账，下次调用会重跑没成功的天。
+        setWaitForTasksToCompleteOnShutdown(true)
+        setAwaitTerminationSeconds(30)
+        initialize()
+    }
+
     companion object {
         const val STOCK_BATCH_EXECUTOR = "stockBatchExecutor"
         const val STOCK_INDICATOR_EXECUTOR = "stockIndicatorExecutor"
+        const val STOCK_ALL_EXECUTOR = "stockAllExecutor"
+        const val STOCK_INCREMENTAL_EXECUTOR = "stockIncrementalExecutor"
     }
 }

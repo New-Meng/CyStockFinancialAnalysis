@@ -285,47 +285,61 @@ data class AkshareStockIndicatorResponse(
     @JsonProperty("data") val data: AkshareStockIndicatorData? = null
 ) : AkshareResponse
 
-// ============================ 日线行情 get-stock-price（v2 / tushare daily） ============================
+// ============================ 每日指标 get-stock-price（v2 / tushare daily_basic） ============================
 
 /**
  * 实测真实结构：
- * {"code":0,"msg":"获取日线行情成功","data":{"items":[
- *   {"ts_code":"600519.SH","trade_date":"20261208","open":1535.0,"high":1535.0,"low":1502.0,
- *    "close":1502.0,"pre_close":1532.88,"change":-30.88,"pct_chg":-2.0145,
- *    "vol":40334.79,"amount":6113999.599}],"total":5579,"truncated":false}}
+ * {"code":0,"msg":"获取每日指标成功","data":{"items":[
+ *   {"ts_code":"000001.SZ","trade_date":"20261209","close":12.08,"turnover_rate":0.6772,
+ *    "turnover_rate_f":1.6103,"volume_ratio":1.03,"pe":5.4986,"pe_ttm":5.3915,"pb":0.4918,
+ *    "ps":1.7835,"ps_ttm":1.7511,"dv_ratio":4.9504,"dv_ttm":5.0414,
+ *    "total_share":1940591.8198,"float_share":1940568.4991,"free_share":816056.5553,
+ *    "total_mv":23442349.1832,"circ_mv":23442067.4691}],"total":5580,"truncated":false}}
  *
- * 与 v1 的日线报文（[com.example.StocktKtService.model.reptilecall.AkshareStockPriceItem]）
- * **字段完全不同**，不能复用：v1 是腾讯接口的 date/open/close/high/low/volume/turnover/amount，
- * 带复权（adjust）；v2 是 tushare 的 trade_date + pre_close/change/pct_chg，只有不复权口径。
+ * 这是 tushare **daily_basic**（每日指标），不是 daily（日线）：
+ * 只给收盘价 + 换手/量比 + PE/PB/PS/股息率 + 股本/市值，**没有开高低收、没有成交量额**。
+ * 与 v1 的腾讯日线报文（[com.example.StocktKtService.model.reptilecall.AkshareStockPriceItem]）
+ * 没有可复用的字段，所以是独立模型。
  *
  * 三个声明要点：
- * 1. 数值用 BigDecimal?：价格要参与复权与股息率计算，Double 的二进制误差会累积；
+ * 1. 数值用 BigDecimal?：估值/股本要参与股息率与市值计算，Double 的二进制误差会累积；
  *    列类型也是 DECIMAL（见 建表sql/stock.sql 的 stock_price_daily_v2）。
  * 2. trade_date 保持 String：tushare 给的是 "YYYYMMDD" 文本，转换交给 service，
  *    模型只如实接收 —— 转不动的那一行由 service 跳过并计数，不会让整包反序列化失败。
  * 3. @JsonIgnoreProperties(ignoreUnknown = true)：Python 侧开了 extra="allow"，
- *    tushare 新增列（如以后的 pe/pb）会原样透传，模型不认识的键必须忽略。
+ *    tushare 新增列会原样透传，模型不认识的键必须忽略。
+ *
+ * 单位一律是上游原始口径，**不做换算**：股本与市值是万股 / 万元，比例字段是百分数（%）。
+ * 亏损股 pe / pe_ttm 是 null（不是 0），故全部可空。
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class AkshareStockPriceItem(
     @JsonProperty("ts_code") val tsCode: String? = null,
     @JsonProperty("trade_date") val tradeDate: String? = null,
-    @JsonProperty("open") val open: BigDecimal? = null,
-    @JsonProperty("high") val high: BigDecimal? = null,
-    @JsonProperty("low") val low: BigDecimal? = null,
     @JsonProperty("close") val close: BigDecimal? = null,
-    @JsonProperty("pre_close") val preClose: BigDecimal? = null,
-    @JsonProperty("change") val change: BigDecimal? = null,
-    @JsonProperty("pct_chg") val pctChg: BigDecimal? = null,
-    @JsonProperty("vol") val vol: BigDecimal? = null,
-    @JsonProperty("amount") val amount: BigDecimal? = null,
-    @JsonProperty("ah_vol") val ahVol: BigDecimal? = null,
-    @JsonProperty("ah_amount") val ahAmount: BigDecimal? = null
+    // —— 换手与量比 ——
+    @JsonProperty("turnover_rate") val turnoverRate: BigDecimal? = null,
+    @JsonProperty("turnover_rate_f") val turnoverRateF: BigDecimal? = null,
+    @JsonProperty("volume_ratio") val volumeRatio: BigDecimal? = null,
+    // —— 估值 ——
+    @JsonProperty("pe") val pe: BigDecimal? = null,
+    @JsonProperty("pe_ttm") val peTtm: BigDecimal? = null,
+    @JsonProperty("pb") val pb: BigDecimal? = null,
+    @JsonProperty("ps") val ps: BigDecimal? = null,
+    @JsonProperty("ps_ttm") val psTtm: BigDecimal? = null,
+    @JsonProperty("dv_ratio") val dvRatio: BigDecimal? = null,
+    @JsonProperty("dv_ttm") val dvTtm: BigDecimal? = null,
+    // —— 股本与市值（万股 / 万元） ——
+    @JsonProperty("total_share") val totalShare: BigDecimal? = null,
+    @JsonProperty("float_share") val floatShare: BigDecimal? = null,
+    @JsonProperty("free_share") val freeShare: BigDecimal? = null,
+    @JsonProperty("total_mv") val totalMv: BigDecimal? = null,
+    @JsonProperty("circ_mv") val circMv: BigDecimal? = null
 )
 
 /**
- * truncated=true 表示返回行数触及 tushare 单次上限 6000（跨多日 × 全市场时会触发），
- * 此时数据可能被静默截断，应改成按 trade_date 单日同步。
+ * truncated=true 表示返回行数触及 tushare 单次上限 6000（跨多日 × 全市场时会触发，
+ * 实测跨 2 天就触顶），此时数据可能被静默截断，应改成按 trade_date 单日同步。
  */
 @JsonIgnoreProperties(ignoreUnknown = true)
 data class AkshareStockPriceData(

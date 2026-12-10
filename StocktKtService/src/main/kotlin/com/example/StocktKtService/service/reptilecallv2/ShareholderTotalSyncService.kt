@@ -7,6 +7,7 @@ import com.example.StocktKtService.model.reptilecallv2.SyncLedgerTaskType
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockShareholderTotalEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockShareholderTotalMapper
 import org.springframework.stereotype.Service
+import java.time.LocalDate
 
 /**
  * 历史股东户数 v2 的同步：拉 tushare stk_holdernumber → 落 stock_shareholder_total_v2。
@@ -47,6 +48,13 @@ class ShareholderTotalSyncService(
      * - [startDate] + [endDate]：按**公告日**区间过滤
      * - 全不传：全市场最新一批
      *
+     * @param batchId     批次 id：合计同步（StockAllSyncService）会下传同一个 id，
+     *                    让 5 千多只股票的成绩归到同一批；单次调用传 null 就自成一批
+     * @param minEndDate  落库下限（含）：报告期末早于它的行直接丢弃。
+     *                    合计同步默认传 2015-01-01，把上游返回的 2001~2014 历史挡在库外。
+     *                    **刻意不在上游参数上过滤**：tushare 的 start_date 指的是公告日，
+     *                    与「报告期末 >= 2015」不是同一个语义，用参数过滤会漏掉
+     *                    「2015 年前报告期、2015 年后更正公告」这类行。
      * @throws com.example.StocktKtService.common.exception.BizException 入参非法（400）、上游不可用（502）
      */
     fun syncShareholderTotal(
@@ -54,7 +62,9 @@ class ShareholderTotalSyncService(
         annDate: String?,
         enddate: String?,
         startDate: String?,
-        endDate: String?
+        endDate: String?,
+        batchId: String? = null,
+        minEndDate: LocalDate? = null
     ): SyncResult {
         val code = TsCode.require(tsCode)
         val reqAnnDate = CompactDate.require(annDate, "annDate")
@@ -66,20 +76,28 @@ class ShareholderTotalSyncService(
         // 校验留在记账之外：400 是入参问题，打上游之前就挡掉了，不产生「一次失败的同步」
         return ledger.record(
             taskType = SyncLedgerTaskType.SHAREHOLDER_TOTAL,
-            batchId = null,
+            batchId = batchId,
             taskKey = SyncLedgerService.keyOf(code, reqEnddate, reqAnnDate, reqStartDate, reqEndDate)
         ) {
-            doSyncShareholderTotal(code, reqAnnDate, reqEnddate, reqStartDate, reqEndDate)
+            doSyncShareholderTotal(code, reqAnnDate, reqEnddate, reqStartDate, reqEndDate, minEndDate)
         }
     }
 
-    /** 实际拉取与落库；入参已由 [syncShareholderTotal] 校验 */
-    private fun doSyncShareholderTotal(
+    /**
+     * 实际拉取与落库；入参已由 [syncShareholderTotal] 校验。
+     *
+     * **internal 而非 private**：增量同步（StockIncrementalSyncService）按公告日拉全市场时，
+     * 需要复用同一套「整形 + 去重 + 分批 upsert」，但记账要记在「哪一天」这个粒度上，
+     * 所以由调用方自己包 ledger.record，这里只做数据搬运。
+     * 放在同包同模块内可见，不对外暴露。
+     */
+    internal fun doSyncShareholderTotal(
         code: String?,
         reqAnnDate: String?,
         reqEnddate: String?,
         reqStartDate: String?,
-        reqEndDate: String?
+        reqEndDate: String?,
+        minEndDate: LocalDate?
     ): SyncResult {
         val started = System.currentTimeMillis()
 
@@ -100,11 +118,19 @@ class ShareholderTotalSyncService(
         // 2) 过滤 + 去重：
         //    · ts_code / end_date 是唯一键的两半，缺一个就没法落库（end_date 是 NOT NULL）；
         //    · 同一 (股票, 报告期末) 只留一条：上游在更正公告后可能给出两行，
-        //      一批 INSERT 里出现两个相同唯一键会互相干扰，显式去重（保留先到的一条）。
+        //      一批 INSERT 里出现两个相同唯一键会互相干扰，显式去重（保留先到的一条）；
+        //    · minEndDate 之外的行（默认 2015 年前）直接丢弃并单独计数。
+        //      这个计数必须与「缺键」「重复」分开，否则合计同步的日志里
+        //      「跳过 64 行」到底是脏数据还是被 2015 门槛挡掉的，永远说不清。
+        var beforeFloor = 0
         val rows = raw.mapNotNull { item ->
             val tsCodeValue = item.tsCode?.trim().orEmpty()
             val endDateValue = CompactDate.toLocalDate(item.endDate)
             if (tsCodeValue.isEmpty() || endDateValue == null) return@mapNotNull null
+            if (minEndDate != null && endDateValue.isBefore(minEndDate)) {
+                beforeFloor++
+                return@mapNotNull null
+            }
             StockShareholderTotalEntity(
                 tsCode = tsCodeValue,
                 endDate = endDateValue,
@@ -115,8 +141,9 @@ class ShareholderTotalSyncService(
 
         val stockCount = rows.mapTo(HashSet()) { it.tsCode }.size
         log.info(
-            "股东户数(v2)整形完成 tsCode={} enddate={} raw={} 可入库={} 跳过={} 股票数={}",
-            code ?: "全市场", reqEnddate ?: "-", raw.size, rows.size, raw.size - rows.size, stockCount
+            "股东户数(v2)整形完成 tsCode={} enddate={} raw={} 可入库={} 跳过={}（其中 <{} 共{}行）股票数={}",
+            code ?: "全市场", reqEnddate ?: "-", raw.size, rows.size, raw.size - rows.size,
+            minEndDate ?: "-", beforeFloor, stockCount
         )
 
         // 3) 空数据保护：上游抽风返回空时直接返回，绝不往下走

@@ -249,38 +249,47 @@ def get_share_out_bonus_v2(
 @router.get(
     "/get-stock-price",
     response_model=StockPriceResponse,
-    # 盘后成交量/成交额等标 N 的列默认不返回，全量输出会带一堆恒为 null 的键
+    # 亏损股 PE 为空，全量输出会带一堆恒为 null 的键
     response_model_exclude_none=True,
-    summary="获取日线行情（同步股价）",
+    summary="获取每日指标（估值 / 换手 / 股本市值）",
     description=(
-        "获取日线行情（tushare daily），一行 = 一只股票的一个交易日。\n\n"
+        "获取每日指标（tushare daily_basic），一行 = 一只股票的一个交易日。\n\n"
+        "**注意：这不是日线的开高低收**。本接口只给收盘价 + 换手率/量比 + PE/PB/PS/股息率 + 股本/市值；"
+        "要开盘价、最高/最低价、成交量额请用 daily 系列接口。\n\n"
         "参数组合决定查询口径：\n"
-        "- **全部不传**：返回最近一个交易日的全市场行情（实测 5579 行），用于同步当日股价\n"
-        "- `trade_date=20261208`：指定交易日的全市场；非交易日返回空列表（不报错）\n"
-        "- `ts_code=600519.SH`：单只股票最近一个交易日\n"
-        "- `ts_code` + `start_date` / `end_date`：单只股票的一段日线\n\n"
-        "⚠️ tushare 单次最多返回 6000 行，**跨多日区间 × 全市场会被静默截断**。"
-        "响应里的 `truncated=true` 表示已触及该上限，应改为按 `trade_date` 单日同步。\n\n"
+        "- **全部不传**：返回最近一个交易日的全市场数据（实测 5580 行），用于同步当日数据\n"
+        "- `trade_date=20261209`：指定交易日的全市场；非交易日返回空列表（不报错）\n"
+        "- `ts_code=600519.SH`：**只返回该股最近 1 个交易日**（daily_basic 不返回全历史！）\n"
+        "- `ts_code` + `start_date` / `end_date`：单只股票的一段每日指标\n\n"
+        "⚠️ tushare 单次最多返回 6000 行，**跨多日区间 × 全市场会被静默截断**"
+        "（实测跨 2 天就触顶，只拿得到最近两天）。响应里的 `truncated=true` 表示已触及该上限，"
+        "应改为按 `trade_date` 单日同步。\n\n"
         "字段口径（tushare 原始单位，不做换算）：\n"
-        "- `open` / `high` / `low` / `close` / `pre_close`：开高低收、昨收（元，昨收为除权价）\n"
-        "- `change`：涨跌额（元），`pct_chg`：涨跌幅（%，基于除权后的昨收计算）\n"
-        "- `vol`：成交量（手，不含盘后），`amount`：成交额（千元，不含盘后）\n"
-        "- `ah_vol` / `ah_amount`：盘后成交量 / 盘后成交额，tushare 默认不返回这两列"
+        "- `close`：当日收盘价（元）\n"
+        "- `turnover_rate` / `turnover_rate_f`：换手率（%），分别按无限售流通股 / 自由流通股计算\n"
+        "- `volume_ratio`：量比（VOL / MA）\n"
+        "- `pe` / `pe_ttm`：市盈率（亏损为空，不是 0）；`pb`：市净率；`ps` / `ps_ttm`：市销率\n"
+        "- `dv_ratio` / `dv_ttm`：股息率（%），后者为 TTM 口径\n"
+        "- `total_share` / `float_share` / `free_share`：总股本 / 流通股本 / 自由流通股本（**万股**）\n"
+        "- `total_mv` / `circ_mv`：总市值 / 流通市值（**万元**）"
     ),
-    response_description="返回标准化的日线行情响应体。",
+    response_description="返回标准化的每日指标响应体。",
 )
 def get_stock_price_v2(
     service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
     ts_code: Annotated[
         str | None,
         Query(
-            description="股票代码，如 `600519.SH`。不传则按交易日拉全市场。",
+            description=(
+                "TS 股票代码，如 `600519.SH`（与 `trade_date` 二选一）。"
+                "只传它时返回最近 1 个交易日；要历史请叠加区间。"
+            ),
             examples=["600519.SH"],
         ),
     ] = None,
     trade_date: Annotated[
         str | None,
-        Query(description="交易日期（YYYYMMDD），如 `20261208`。", examples=["20261208"]),
+        Query(description="交易日期（YYYYMMDD），如 `20261209`。", examples=["20261209"]),
     ] = None,
     start_date: Annotated[
         str | None,
@@ -316,7 +325,7 @@ def get_stock_price_v2(
         ) from exc
 
     return StockPriceResponse(
-        **success_response(data=data.model_dump(), msg="获取日线行情成功")
+        **success_response(data=data.model_dump(), msg="获取每日指标成功")
     )
 
 

@@ -24,9 +24,38 @@ enum class SyncLedgerTaskType(
     val label: String
 ) {
     INDICATOR("INDICATOR", "关键指标"),
+
+    /*
+     * 单股维度的关键指标，task_key 是 tsCode（可带期号，形如 `600519.SH|20260930`）。
+     *
+     * 为什么不并进 INDICATOR：INDICATOR 的 task_key 是**期号**，一期一行代表「全市场这一期」；
+     * 单股的 task_key 是**股票代码**，两者语义完全不同。混在一个 task_type 里，
+     * 「这一期全市场跑过没有」会变成一次带 NOT LIKE 的模糊判断，
+     * 而水位计算恰恰依赖这个判断准确 —— 分开之后查水位就是纯粹的等值区间查询。
+     */
+    INDICATOR_STOCK("INDICATOR_STOCK", "关键指标(单股)"),
+
     SHAREHOLDER_TOTAL("SHAREHOLDER_TOTAL", "股东户数"),
     SHARE_OUT_BONUS("SHARE_OUT_BONUS", "分红送股"),
-    PRICE_DAILY("PRICE_DAILY", "日线行情")
+    /** 枚举值 PRICE_DAILY 保留不改：库里已有历史账本用它做键，只更新了对外的中文名 */
+    PRICE_DAILY("PRICE_DAILY", "每日指标"),
+
+    /*
+     * 下面三个是**增量同步**专用的账本维度：
+     * 同样写 stock_sync_ledger_v2，但 task_key 是「一天」（yyyyMMdd）而不是股票/期号。
+     *
+     * 为什么不复用上面三个：增量的水位判定靠「这一天扫过没有」，
+     * 而 SHAREHOLDER_TOTAL 的 task_key 是 tsCode 拼出来的键，两者语义不同，
+     * 混在一起会让「查某维度已扫到哪天」变成一次模糊匹配。
+     * 分成独立维度后，查水位就是一趟 `task_type IN (...) AND task_key BETWEEN ...`。
+     *
+     * 分红为什么拆成两个维度：预案公告日（ann_date）和实施公告日（imp_ann_date）是两条独立的抓取通道。
+     * 预案那行的 ann_date 永远停在预案日，后续推进到「实施」只改 imp_ann_date，
+     * 只扫 ann_date 会永久漏掉所有实施数据 —— 所以两个维度必须各自记水位。
+     */
+    SHAREHOLDER_TOTAL_ANN("SHAREHOLDER_TOTAL_ANN", "股东户数(按公告日)"),
+    SHARE_OUT_BONUS_ANN("SHARE_OUT_BONUS_ANN", "分红送股(公告日)"),
+    SHARE_OUT_BONUS_IMP("SHARE_OUT_BONUS_IMP", "分红送股(实施公告日)")
 }
 
 /**

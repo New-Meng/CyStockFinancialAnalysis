@@ -370,4 +370,34 @@
         SELECT COUNT(*) FROM stock_financial_indicator_v2
     </select>
 
+    <!--
+      最新报告期，增量刷新算起点用。表空时返回 null（MyBatis 对单值 null 不报错，Kotlin 侧声明成可空即可）。
+      resultType 用 java.time.LocalDate：MyBatis 3.4.5+ 内置 JSR-310 类型处理器，
+      DATE 列会直接映射成 LocalDate，不必绕 String 再解析（实体类里 endDate 也是 LocalDate）。
+    -->
+    <select id="selectMaxEndDate" resultType="java.time.LocalDate">
+        SELECT MAX(end_date) FROM stock_financial_indicator_v2
+    </select>
+
+    <!--
+      每期已入库行数：增量窗口用它识别「账本说成功、库里却没数据」的空壳期。
+      resultMap 而不是 resultType + 别名：本文件所属项目没开 mapUnderscoreToCamelCase，
+      靠 MySQL 的列别名保留大小写并不可靠（部分驱动会做小写化）。
+
+      这里用 setter 映射（<result>）而不是构造器映射（<constructor>）：
+      Kotlin 的 Long 属性在字节码里是原始类型 long，MyBatis 找构造器时用的是装箱的
+      java.lang.Long，签名对不上会抛 NoSuchMethodException（已实测踩到）。
+    -->
+    <resultMap id="periodStatMap" type="com.example.StocktKtService.model.reptilecallv2.IndicatorPeriodStat">
+        <result property="endDate" column="end_date" javaType="java.time.LocalDate"/>
+        <result property="rowCount" column="row_count" javaType="java.lang.Long"/>
+    </resultMap>
+
+    <select id="selectEndDateCounts" resultMap="periodStatMap">
+        SELECT end_date, COUNT(*) AS row_count
+        FROM stock_financial_indicator_v2
+        GROUP BY end_date
+        ORDER BY end_date
+    </select>
+
 </mapper>

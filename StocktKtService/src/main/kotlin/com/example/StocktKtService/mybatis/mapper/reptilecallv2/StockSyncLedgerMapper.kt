@@ -51,4 +51,22 @@ interface StockSyncLedgerMapper {
         @Param("batchId") batchId: String,
         @Param("status") status: String
     ): List<StockSyncLedgerEntity>
+
+    /**
+     * 按「任务类型 + 期号范围」查记录，增量同步据此判断「哪些天已经扫过」。
+     *
+     * 跨批次查询（**不看 batch_id**）：数据有没有入库与哪一轮跑无关，
+     * 昨天 A 批跑成功的天，今天 B 批不该再打一次上游。
+     *
+     * @param taskTypes 类型集合，如 [SHAREHOLDER_TOTAL_ANN, SHARE_OUT_BONUS_ANN, SHARE_OUT_BONUS_IMP]
+     * @param fromKey   期号下界（含），yyyyMMdd 格式；定长字符串的字典序即时间序
+     * @param toKey     期号上界（含）
+     * @param statuses  只取这些状态，通常是 SUCCESS + EMPTY（空数据也算扫过）
+     */
+    fun selectByTypesAndKeyRange(
+        @Param("taskTypes") taskTypes: List<String>,
+        @Param("fromKey") fromKey: String,
+        @Param("toKey") toKey: String,
+        @Param("statuses") statuses: List<String>
+    ): List<StockSyncLedgerEntity>
 }

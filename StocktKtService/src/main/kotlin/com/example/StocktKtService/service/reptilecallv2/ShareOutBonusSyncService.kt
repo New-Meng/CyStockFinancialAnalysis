@@ -8,6 +8,7 @@ import com.example.StocktKtService.model.reptilecallv2.SyncLedgerTaskType
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockShareOutBonusEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockShareOutBonusMapper
 import org.springframework.stereotype.Service
+import java.time.LocalDate
 
 /**
  * 分红送股 v2 的同步：拉 tushare dividend → 落 stock_share_out_bonus_v2。
@@ -46,6 +47,8 @@ class ShareOutBonusSyncService(
      * - [annDate]     ：某公告日全市场的分红公告
      * - [recordDate] / [exDate] / [impAnnDate]：按股权登记日 / 除权除息日 / 实施公告日定位
      * - [divProc]     ：进度过滤（预披露 / 预案 / 股东大会通过 / 实施），只能作为附加条件
+     * - [batchId]     ：批次 id，合计同步下传同一个，单次调用传 null 自成一批
+     * - [minEndDate]  ：落库下限（含），早于它的分红年度丢弃；合计同步默认 2015-01-01
      *
      * @throws com.example.StocktKtService.common.exception.BizException 缺少定位条件 / 格式不对（400）、
      *         上游不可用（502）
@@ -56,7 +59,9 @@ class ShareOutBonusSyncService(
         recordDate: String?,
         exDate: String?,
         impAnnDate: String?,
-        divProc: String?
+        divProc: String?,
+        batchId: String? = null,
+        minEndDate: LocalDate? = null
     ): SyncResult {
         val code = TsCode.require(tsCode)
         val reqAnnDate = CompactDate.require(annDate, "annDate")
@@ -79,23 +84,32 @@ class ShareOutBonusSyncService(
         // 若只拼 tsCode，账本里两次会撞同一个唯一键、后一次覆盖前一次。
         return ledger.record(
             taskType = SyncLedgerTaskType.SHARE_OUT_BONUS,
-            batchId = null,
+            batchId = batchId,
             taskKey = SyncLedgerService.keyOf(
                 code, reqAnnDate, reqRecordDate, reqExDate, reqImpAnnDate, reqDivProc
             )
         ) {
-            doSyncShareOutBonus(code, reqAnnDate, reqRecordDate, reqExDate, reqImpAnnDate, reqDivProc)
+            doSyncShareOutBonus(
+                code, reqAnnDate, reqRecordDate, reqExDate, reqImpAnnDate, reqDivProc, minEndDate
+            )
         }
     }
 
-    /** 实际拉取与落库；入参已由 [syncShareOutBonus] 校验 */
-    private fun doSyncShareOutBonus(
+    /**
+     * 实际拉取与落库；入参已由 [syncShareOutBonus] 校验。
+     *
+     * **internal 而非 private**：增量同步（StockIncrementalSyncService）按公告日 / 实施公告日
+     * 逐日拉全市场时复用它。那两个通道必须各自记账（两条通道漏一条就永久丢数据），
+     * 而公开方法的定位条件校验（至少一个）在这里已经天然满足，所以直接走内部方法。
+     */
+    internal fun doSyncShareOutBonus(
         code: String?,
         reqAnnDate: String?,
         reqRecordDate: String?,
         reqExDate: String?,
         reqImpAnnDate: String?,
-        reqDivProc: String?
+        reqDivProc: String?,
+        minEndDate: LocalDate?
     ): SyncResult {
         val started = System.currentTimeMillis()
 
@@ -119,11 +133,18 @@ class ShareOutBonusSyncService(
         //    · ts_code / end_date 缺失的行无法入库（唯一键，且 end_date NOT NULL）；
         //    · 其余日期为空是业务语义（方案还没走到那一步），照常落 NULL，不跳过；
         //    · div_proc 为空时落空串：唯一键里的 NULL 不参与去重（MySQL 允许多行 NULL），
-        //      一旦上游漏给进度，重复同步就会不断插新行，所以实体侧统一成 ""。
+        //      一旦上游漏给进度，重复同步就会不断插新行，所以实体侧统一成 ""；
+        //    · minEndDate 之外的分红年度（默认 2015 年前）丢弃并单独计数 —— 与「缺键」「重复」
+        //      分开计，否则合计同步日志里的「跳过 50 行」看不出是脏数据还是被门槛挡掉的。
+        var beforeFloor = 0
         val rows = raw.mapNotNull { item ->
             val tsCodeValue = item.tsCode?.trim().orEmpty()
             val endDateValue = CompactDate.toLocalDate(item.endDate)
             if (tsCodeValue.isEmpty() || endDateValue == null) return@mapNotNull null
+            if (minEndDate != null && endDateValue.isBefore(minEndDate)) {
+                beforeFloor++
+                return@mapNotNull null
+            }
             StockShareOutBonusEntity(
                 tsCode = tsCodeValue,
                 endDate = endDateValue,
@@ -146,9 +167,9 @@ class ShareOutBonusSyncService(
 
         val stockCount = rows.mapTo(HashSet()) { it.tsCode }.size
         log.info(
-            "分红送股(v2)整形完成 tsCode={} annDate={} divProc={} raw={} 可入库={} 跳过={} 股票数={}",
+            "分红送股(v2)整形完成 tsCode={} annDate={} divProc={} raw={} 可入库={} 跳过={}（其中 <{} 共{}行）股票数={}",
             code ?: "全市场", reqAnnDate ?: "-", reqDivProc ?: "-",
-            raw.size, rows.size, raw.size - rows.size, stockCount
+            raw.size, rows.size, raw.size - rows.size, minEndDate ?: "-", beforeFloor, stockCount
         )
 
         // 3) 空数据保护：上游抽风返回空时直接返回，绝不往下走。

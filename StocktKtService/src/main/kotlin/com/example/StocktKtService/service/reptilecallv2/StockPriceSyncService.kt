@@ -9,15 +9,18 @@ import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockPriceDailyM
 import org.springframework.stereotype.Service
 
 /**
- * 日线行情 v2 的同步：拉 tushare daily → 落 stock_price_daily_v2。
+ * 每日指标 v2 的同步：拉 tushare daily_basic → 落 stock_price_daily_v2。
  *
  * 与 v1 的 [com.example.StocktKtService.service.reptilecall.StockPriceHistoryService]
  * 的分工：
  * - v1 是「查库算缺口 → 只补增量」，因为它对接的腾讯接口按股票取、且有复权三桶；
- * - v2 是「入参给什么就拉什么」，只做一次 upsert —— tushare daily 的定位是
- *   「按交易日同步当日全市场」，增量由调用方按 tradeDate 逐日推进（每日只拉一天，
+ * - v2 是「入参给什么就拉什么」，只做一次 upsert —— tushare daily_basic 的定位是
+ *   「按交易日同步当日全市场指标」，增量由调用方按 tradeDate 逐日推进（每日只拉一天，
  *   不需要算水位线；补历史才传 startDate/endDate）。
  * 两条链路写的是两张表（stock_price_daily / stock_price_daily_v2），互不影响。
+ *
+ * 一个必须记住的口径差别：daily_basic **不返回开高低收与成交量额**，
+ * 只有收盘价 + 换手/量比 + PE/PB/PS/股息率 + 股本市值。要 K 线数据得另接 daily。
  *
  * 三个刻意的设计：
  * 1. **不加 @Transactional**：方法体里有读超时 20s 的 HTTP 调用，包事务等于占住一个
@@ -43,12 +46,13 @@ class StockPriceSyncService(
     private val log = logger()
 
     /**
-     * 同步日线行情（v2）。
+     * 同步每日指标（v2）。
      *
      * 参数组合与 Python 侧一致，全都不传表示「最近一个交易日的全市场」：
-     * - [tsCode]    ：单只股票，如 600519.SH；不传则按交易日拉全市场
-     * - [tradeDate] ：指定交易日，如 20261208；非交易日上游返回空列表（不报错）
-     * - [startDate] / [endDate]：区间；与 tsCode 搭配是「单只股票的一段日线」
+     * - [tsCode]    ：单只股票，如 600519.SH；**只传它时上游只给最近 1 个交易日**，
+     *                 要历史必须同时给 startDate / endDate
+     * - [tradeDate] ：指定交易日，如 20261209；非交易日上游返回空列表（不报错）
+     * - [startDate] / [endDate]：区间；与 tsCode 搭配是「单只股票的一段指标序列」
      *
      * 出参与其它同步接口同一套 [SyncResult]：total 是上游原始行数，
      * saved 是过滤去重后可入库的行数，skipped 是脏行 + 重复行的合计。
@@ -89,13 +93,13 @@ class StockPriceSyncService(
     ): SyncResult {
         val started = System.currentTimeMillis()
 
-        // 1) 拉取：日期、价格原样接收，不做单位换算
-        val data = akshareClient.getStockPriceDaily(code, reqTradeDate, reqStartDate, reqEndDate)
+        // 1) 拉取：指标原样接收，不做单位换算（万股 / 万元 / 百分数）
+        val data = akshareClient.getStockPriceDailyBasic(code, reqTradeDate, reqStartDate, reqEndDate)
 
-        // 触顶说明上游可能截断了数据（跨多日 × 全市场时尤甚），落库前先留明确痕迹
+        // 触顶说明上游可能截断了数据（跨多日 × 全市场时尤甚，实测跨 2 天就触顶），先留明确痕迹
         if (data.truncated == true) {
             log.warn(
-                "日线行情(v2) 上游返回触及单次上限 6000 行，数据可能不完整 tsCode={} tradeDate={} range={}~{}",
+                "每日指标(v2) 上游返回触及单次上限 6000 行，数据可能不完整 tsCode={} tradeDate={} range={}~{}",
                 code ?: "-", reqTradeDate ?: "-", reqStartDate ?: "-", reqEndDate ?: "-"
             )
         }
@@ -113,22 +117,27 @@ class StockPriceSyncService(
             StockPriceDailyEntity(
                 tsCode = tsCodeValue,
                 tradeDate = tradeDateValue,
-                openPrice = item.open,
-                highPrice = item.high,
-                lowPrice = item.low,
                 closePrice = item.close,
-                preClose = item.preClose,
-                priceChange = item.change,
-                pctChg = item.pctChg,
-                vol = item.vol,
-                amount = item.amount,
-                ahVol = item.ahVol,
-                ahAmount = item.ahAmount
+                turnoverRate = item.turnoverRate,
+                turnoverRateF = item.turnoverRateF,
+                volumeRatio = item.volumeRatio,
+                pe = item.pe,
+                peTtm = item.peTtm,
+                pb = item.pb,
+                ps = item.ps,
+                psTtm = item.psTtm,
+                dvRatio = item.dvRatio,
+                dvTtm = item.dvTtm,
+                totalShare = item.totalShare,
+                floatShare = item.floatShare,
+                freeShare = item.freeShare,
+                totalMv = item.totalMv,
+                circMv = item.circMv
             )
         }.distinctBy { it.tsCode to it.tradeDate }
 
         log.info(
-            "日线行情(v2)整形完成 tsCode={} tradeDate={} range={}~{} raw={} 可入库={} 跳过={}",
+            "每日指标(v2)整形完成 tsCode={} tradeDate={} range={}~{} raw={} 可入库={} 跳过={}",
             code ?: "全市场", reqTradeDate ?: "-", reqStartDate ?: "-", reqEndDate ?: "-",
             raw.size, rows.size, raw.size - rows.size
         )
@@ -138,7 +147,7 @@ class StockPriceSyncService(
         if (rows.isEmpty()) {
             val cost = System.currentTimeMillis() - started
             log.warn(
-                "日线行情(v2) 无可落库数据 tsCode={} tradeDate={} range={}~{} raw={} cost={}ms",
+                "每日指标(v2) 无可落库数据 tsCode={} tradeDate={} range={}~{} raw={} cost={}ms",
                 code ?: "全市场", reqTradeDate ?: "-", reqStartDate ?: "-", reqEndDate ?: "-",
                 raw.size, cost
             )
@@ -151,19 +160,19 @@ class StockPriceSyncService(
             )
         }
 
-        // 4) 分批落库：500 条一批。单条 13 列，500 条约 25KB，远低于 max_allowed_packet
+        // 4) 分批落库：500 条一批。单条 18 列，500 条约 40KB，远低于 max_allowed_packet
         val batches = rows.chunked(UPSERT_BATCH_SIZE)
         var affected = 0
         batches.forEachIndexed { idx, batch ->
             affected += stockPriceDailyMapper.upsertBatch(batch)
-            log.info("日线行情(v2)落库批次 {}/{} size={}", idx + 1, batches.size, batch.size)
+            log.info("每日指标(v2)落库批次 {}/{} size={}", idx + 1, batches.size, batch.size)
         }
 
         val cost = System.currentTimeMillis() - started
         // affected 只适合放日志：MySQL 对 ON DUPLICATE KEY UPDATE 的计数是
         // 新增 1 / 更新 2 / 值未变 0，不能当「写入条数」用（与其它同步接口同一口径）。
         log.info(
-            "日线行情(v2)落库完成 tsCode={} tradeDate={} total={} saved={} skipped={} batches={} affected={} cost={}ms",
+            "每日指标(v2)落库完成 tsCode={} tradeDate={} total={} saved={} skipped={} batches={} affected={} cost={}ms",
             code ?: "全市场", reqTradeDate ?: "-", raw.size, rows.size, raw.size - rows.size,
             batches.size, affected, cost
         )

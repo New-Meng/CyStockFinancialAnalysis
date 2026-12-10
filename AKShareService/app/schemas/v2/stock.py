@@ -403,47 +403,64 @@ class ShareOutBonusResponse(BaseModel):
 
 
 class StockPriceItem(BaseModel):
-    """tushare daily 单条日线行情（一行 = 一只股票的一个交易日）。
+    """tushare daily_basic 单条每日指标（一行 = 一只股票的一个交易日）。
 
     说明：
-      - 价格字段单位是元，`vol` 是手、`amount` 是千元（tushare 原始口径，不做换算）。
-      - `pct_chg` 是基于**除权后**昨收计算的涨跌幅（%），与行情软件的涨跌幅口径一致。
-      - `ah_vol` / `ah_amount`（盘后成交量/成交额）是文档标 N 的字段，本接口没有 fields 入参，
-        tushare 默认不返回，所以通常为 null，保留定义是为了兼容上游返回这两列的场景。
+      - 这个接口给的是**每日指标**（收盘价 + 换手/量比 + 估值 + 股本/市值），
+        不是日线的开高低收与成交量额；要那些字段请用 daily。
+      - 单位全部沿用 tushare 原始口径，不做换算：股本与市值是**万股 / 万元**，
+        不是股 / 元；比例类字段是百分数（%），不是小数。
+      - 亏损股的 `pe` / `pe_ttm` 为空（不是 0），所以无条件声明为可选。
       - 字段名沿用 tushare 原生英文列名，中文含义见各字段 description。
     """
 
     # 允许 tushare 新增的列透传，避免字段升级后数据被模型过滤掉
     model_config = {"extra": "allow"}
 
-    ts_code: str | None = Field(default=None, description="股票代码。", examples=["600519.SH"])
+    ts_code: str | None = Field(default=None, description="TS 股票代码。", examples=["600519.SH"])
     trade_date: str | None = Field(
-        default=None, description="交易日期，格式 YYYYMMDD。", examples=["20261208"]
+        default=None, description="交易日期，格式 YYYYMMDD。", examples=["20261209"]
     )
-    open: float | None = Field(default=None, description="开盘价（元）。")
-    high: float | None = Field(default=None, description="最高价（元）。")
-    low: float | None = Field(default=None, description="最低价（元）。")
-    close: float | None = Field(default=None, description="收盘价（元）。")
-    pre_close: float | None = Field(default=None, description="昨收价（除权价，元）。")
-    change: float | None = Field(default=None, description="涨跌额（元）。")
-    pct_chg: float | None = Field(
-        default=None, description="涨跌幅（%），基于除权后的昨收计算。"
+    close: float | None = Field(default=None, description="当日收盘价（元）。")
+
+    # —— 换手与量比 ——
+    turnover_rate: float | None = Field(
+        default=None, description="换手率（%）：成交量 / 无限售流通股数。"
     )
-    vol: float | None = Field(default=None, description="成交量（手，不含盘后）。")
-    amount: float | None = Field(default=None, description="成交额（千元，不含盘后）。")
-    ah_vol: float | None = Field(
-        default=None, description="盘后成交量（手）（文档标 N，默认不返回）。"
+    turnover_rate_f: float | None = Field(
+        default=None, description="换手率（%，自由流通股）：成交量 / 自由流通股数。"
     )
-    ah_amount: float | None = Field(
-        default=None, description="盘后成交额（千元）（文档标 N，默认不返回）。"
+    volume_ratio: float | None = Field(default=None, description="量比（VOL / MA）。")
+
+    # —— 估值 ——
+    pe: float | None = Field(default=None, description="市盈率（总市值 / 净利润），亏损的为空。")
+    pe_ttm: float | None = Field(default=None, description="市盈率（TTM），亏损的为空。")
+    pb: float | None = Field(
+        default=None, description="市净率（总市值 / (净资产 - 其他权益工具)）。"
     )
+    ps: float | None = Field(default=None, description="市销率（总市值 / 营业收入，最新年报）。")
+    ps_ttm: float | None = Field(default=None, description="市销率（TTM）。")
+    dv_ratio: float | None = Field(
+        default=None, description="股息率（%），除息日发生在去年期间的派现。"
+    )
+    dv_ttm: float | None = Field(
+        default=None,
+        description="股息率（TTM，%），除息日在近 12 个月且分红报告期在 12 个月以内的派现。",
+    )
+
+    # —— 股本与市值（单位：万股 / 万元） ——
+    total_share: float | None = Field(default=None, description="总股本（万股）。")
+    float_share: float | None = Field(default=None, description="流通股本（万股）。")
+    free_share: float | None = Field(default=None, description="自由流通股本（万股）。")
+    total_mv: float | None = Field(default=None, description="总市值（万元）。")
+    circ_mv: float | None = Field(default=None, description="流通市值（万元）。")
 
 
 class StockPriceData(BaseModel):
     items: list[StockPriceItem] = Field(
-        description="日线行情记录列表：一行 = 一只股票的一个交易日。"
+        description="每日指标记录列表：一行 = 一只股票的一个交易日。"
     )
-    total: int = Field(description="记录数。", examples=[5579])
+    total: int = Field(description="记录数。", examples=[5580])
     truncated: bool = Field(
         default=False,
         description=(
@@ -455,8 +472,8 @@ class StockPriceData(BaseModel):
 
 class StockPriceResponse(BaseModel):
     code: int = Field(description="业务状态码，0 表示成功。", examples=[0])
-    msg: str = Field(description="接口处理结果说明。", examples=["获取日线行情成功"])
-    data: StockPriceData = Field(description="日线行情数据主体。")
+    msg: str = Field(description="接口处理结果说明。", examples=["获取每日指标成功"])
+    data: StockPriceData = Field(description="每日指标数据主体。")
 
 
 class ShareholderTotalItem(BaseModel):

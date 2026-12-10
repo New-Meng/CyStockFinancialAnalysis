@@ -6,6 +6,8 @@ import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecallv2.IndicatorFullSyncSnapshot
 import com.example.StocktKtService.model.reptilecallv2.IndicatorPeriodFailure
 import com.example.StocktKtService.model.reptilecallv2.SyncLedgerTaskType
+import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockFinancialIndicatorMapper
+import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockSyncLedgerMapper
 import org.springframework.beans.factory.annotation.Qualifier
 import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import org.springframework.stereotype.Service
@@ -61,7 +63,9 @@ import java.util.concurrent.atomic.AtomicLong
 @Service("stockIndicatorFullSyncServiceV2")
 class StockIndicatorFullSyncService(
     private val indicatorSyncService: StockIndicatorSyncService,
+    private val indicatorMapper: StockFinancialIndicatorMapper,
     private val ledger: SyncLedgerService,
+    private val ledgerMapper: StockSyncLedgerMapper,
     @Qualifier(BatchExecutorConfig.STOCK_INDICATOR_EXECUTOR)
     private val executor: ThreadPoolTaskExecutor
 ) {
@@ -94,6 +98,27 @@ class StockIndicatorFullSyncService(
 
     @Volatile
     private var totalPeriods = 0
+
+    /** 本轮是怎么定出窗口的：FULL=日期区间 / PERIOD=指定单期 / AUTO=账本水位自动算 */
+    @Volatile
+    private var runMode: String? = null
+
+    /** 本轮里「无条件重刷」的期数（最近 N 期，披露期内数据仍在增长，必须重扫） */
+    @Volatile
+    private var basePeriods = 0
+
+    /** 本轮里「因为缺口而补跑」的期数 = totalPeriods - basePeriods（负数时按 0 展示） */
+    @Volatile
+    private var gapPeriods = 0
+
+    /**
+     * 账本 + 库内数据共同确认「已覆盖到」的最新一期。
+     *
+     * 它是这次窗口「从哪儿开始补」的依据，也是排查「为什么跑了 6 期」最直观的线索：
+     * watermark 之后到锚点之间的期，就是本次要跑的期。
+     */
+    @Volatile
+    private var watermarkPeriod: String? = null
 
     /**
      * 本轮的批次 id，形如 `INDICATOR-20261209-171230-A3F9`。
@@ -139,11 +164,173 @@ class StockIndicatorFullSyncService(
      * @throws BizException 日期非法 / 区间内没有报告期（400）、已有同步在执行（409）、
      *                      线程池提交失败（500）
      */
-    fun start(startDate: String?, endDate: String?): IndicatorFullSyncSnapshot {
+    fun start(startDate: String?, endDate: String?): IndicatorFullSyncSnapshot =
         // 参数校验和报告期展开都放在锁外：非法入参不该占用 running 标志。
         // 顺带让「区间内没有报告期」这类错误在提交任务之前就暴露。
-        val plan = planPeriods(startDate, endDate)
+        launch(planPeriods(startDate, endDate))
 
+    /**
+     * 增量刷新：窗口由**账本水位 + 库内行数**共同算出，不用人工心算期号。
+     *
+     * 三种形态（同一个接口，看入参）：
+     * 1. `period=20260930` —— 只跑这一期，跳过一切推算（手工补某一期用）；
+     * 2. 全不传 —— 自动：最近 [DEFAULT_LOOKBACK_PERIODS] 期无条件重刷，
+     *    更早的缺口一路往前补到「连续两期库里都有足量数据」为止；
+     * 3. 只传 [lookbackPeriods] / [maxGapPeriods] —— 微调上面那套自动窗口。
+     *
+     * 锚点仍是「今天之前的最后一个季度末」，**不是**库里的 `MAX(end_date)`：
+     * 前者代表「上游此刻应该有数据的最新期」，库落后恰恰是要用缺口扩展去补的场景，
+     * 拿库里的值当锚点会把缺口算成 0。
+     *
+     * 水位判定以**库内每期行数**为准，而不是「账本上有没有 SUCCESS」：
+     * - 账本说跑过、库里却是空壳（上游截断 / 落库中断），只有行数看得出来；
+     * - 账本被清理过、库里数据还在（真实发生过：清完账本再跑增量），
+     *   只看账本会把 47 期全判成缺口，直接 400。
+     * 数据本身才是最终事实，账本只是过程记录。
+     *
+     * @param period          报告期 YYYYMMDD；传了就只跑这一期
+     * @param lookbackPeriods 基础重刷期数，范围 2~5，不传默认 2
+     * @param maxGapPeriods   自动往前补的缺口上限期数，默认 12，范围 1~40
+     * @throws BizException 期号非法/非季度末/未来（400）、缺口超过上限（400）、表内无数据（400）、
+     *                      已有同步在执行（409）
+     */
+    fun startIncremental(
+        period: String?,
+        lookbackPeriods: Int?,
+        maxGapPeriods: Int?
+    ): IndicatorFullSyncSnapshot {
+        val single = period?.trim().orEmpty()
+        val plan = if (single.isNotEmpty()) {
+            singlePeriodPlan(single)
+        } else {
+            autoIncrementalPlan(lookbackPeriods, maxGapPeriods)
+        }
+        return launch(plan)
+    }
+
+    /**
+     * 单期计划：不推算窗口，只跑这一期。
+     *
+     * 为什么要拦「非季度末」：tushare 对 20260915 这种日期稳定返回 0 行。
+     * 放过去的话，一次必然失败的上游请求 + 一条 EMPTY 账本记录，
+     * 而那条 EMPTY 会被水位算法当成「这一期扫过了」—— 白花的钱事小，污染水位事大。
+     */
+    private fun singlePeriodPlan(value: String): PeriodPlan {
+        val text = CompactDate.require(value, "period")
+            ?: throw BizException.badRequest("period 不能为空，格式 YYYYMMDD，例如 20260930")
+        val date = CompactDate.toLocalDate(text)
+            ?: throw BizException.badRequest("period($text) 不是合法日期，请传 YYYYMMDD，例如 20260930")
+        val today = LocalDate.now()
+        if (date.isAfter(today)) {
+            throw BizException.badRequest("period($text) 晚于今天（$today），这一期还不可能有任何数据")
+        }
+        if (!isQuarterEnd(date)) {
+            throw BizException.badRequest(
+                "period($text) 不是季度末：A 股报告期只有 03-31 / 06-30 / 09-30 / 12-31，" +
+                    "其它日期上游会稳定返回 0 行"
+            )
+        }
+        requireBaseline()
+        return PeriodPlan(date, date, listOf(text), MODE_PERIOD, basePeriods = 1)
+    }
+
+    /**
+     * 自动窗口：最近 N 期必跑 + 往前补缺口。
+     *
+     * 缺口识别是「由近到远」扫的，遇到连续 [CONFIRM_STREAK] 期库内都有足量数据就停 ——
+     * 连续两期而不是一期，是为了防「个别期被误删」：单期有数据只能说明这一期在，
+     * 更老的那期可能缺，多扫一期只多花 20 秒，漏一期要用 full 补十几分钟。
+     *
+     * 缺口超过 [maxGapPeriods] 时直接 400 而不是截断：截断会得到一份
+     * 「看着成功、其实还差一大段」的数据，这比报错难发现得多。
+     */
+    private fun autoIncrementalPlan(
+        lookbackPeriods: Int?,
+        maxGapPeriods: Int?
+    ): PeriodPlan {
+        val today = LocalDate.now()
+        val anchor = latestQuarterEndOnOrBefore(today)
+        val baseCount = normalizeLookback(lookbackPeriods)
+        val gapLimit = normalizeGapLimit(maxGapPeriods)
+
+        requireBaseline()
+
+        // 多取一期当「哨兵」：如果连最早那一期都还是缺口，说明真实缺口比上限更大
+        val candidates = lastNQuarterEnds(anchor, baseCount + gapLimit + 1)
+            .filter { !it.isBefore(DEFAULT_START) }
+        val baseFrom = candidates[candidates.size - baseCount]
+
+        // 库内每期行数：这一期「真的有数据」吗
+        val rowCounts = indicatorMapper.selectEndDateCounts()
+            .mapNotNull { stat -> stat.endDate?.let { date -> date.format(COMPACT) to stat.rowCount } }
+            .toMap()
+
+        var from = baseFrom
+        var confirmed = 0
+        for (date in candidates.filter { it.isBefore(baseFrom) }.asReversed()) {
+            val populated = (rowCounts[date.format(COMPACT)] ?: 0L) >= MIN_PERIOD_ROWS
+            if (populated) {
+                confirmed++
+                if (confirmed >= CONFIRM_STREAK) break
+            } else {
+                // 一旦断了就重置：后面（更老）的期即便有数据，也说明中间这一段是缺的
+                confirmed = 0
+                from = date
+            }
+        }
+
+        // 扫到哨兵还没停 = 缺口比上限更大。除非哨兵已经是能取到的最早期（2015-03-31），
+        // 那种情况缺口是有限的，直接跑完即可。
+        if (from == candidates.first() && from.isAfter(DEFAULT_START)) {
+            throw BizException.badRequest(
+                "缺口超过 $gapLimit 期（从 $anchor 一路往前数到 ${candidates.first()} 都缺数据），" +
+                    "增量接口不适合补这么大的缺口；请用全量接口 " +
+                    "/api/v2/reptile/sync-stock-indicator/full?startDate=yyyy-MM-dd 指定起点，" +
+                    "或调大 maxGapPeriods（上限 $MAX_GAP_LIMIT）"
+            )
+        }
+
+        val periods = candidates.filter { !it.isBefore(from) }.map { it.format(COMPACT) }
+        val gapCount = (periods.size - baseCount).coerceAtLeast(0)
+        val watermark = candidates.filter { it.isBefore(from) }.maxOrNull()?.format(COMPACT)
+
+        log.info(
+            "关键指标(v2)增量：锚点={} 基础重刷{}期 缺口{}期 共{}期 {}~{} 水位={}",
+            anchor, baseCount, gapCount, periods.size, periods.first(), periods.last(), watermark ?: "-"
+        )
+        return PeriodPlan(
+            start = from,
+            end = anchor,
+            periods = periods,
+            mode = MODE_AUTO,
+            basePeriods = baseCount,
+            gapPeriods = gapCount,
+            watermark = watermark
+        )
+    }
+
+    /** 库空时增量毫无意义：没有「已覆盖到哪期」可参考，直接引导去全量 */
+    private fun requireBaseline() {
+        val dbMax = indicatorMapper.selectMaxEndDate()
+        if (dbMax == null) {
+            throw BizException.badRequest(
+                "stock_financial_indicator_v2 还没有任何数据，无法增量；请先用全量接口 " +
+                    "/api/v2/reptile/sync-stock-indicator/full 跑一次初始同步"
+            )
+        }
+    }
+
+    /** 季度末判定：月份能被 3 整除，且是该月最后一天 */
+    private fun isQuarterEnd(date: LocalDate): Boolean =
+        date.monthValue % 3 == 0 && date.dayOfMonth == date.lengthOfMonth()
+
+    /**
+     * 真正的启动逻辑：入参已经展开成 [PeriodPlan]，这里只负责抢锁、建批次、提交线程池。
+     *
+     * 抽出来是为了让「全量（给区间）」和「增量（给期数）」共用同一份编排 ——
+     * 两份复制的编排一定会有一边忘了放锁或者忘了清计数。
+     */
+    private fun launch(plan: PeriodPlan): IndicatorFullSyncSnapshot {
         // 批次 id 在锁外生成：它只是个标识，即使随后 CAS 失败被 409 掉，
         // 浪费一个 id 也无害（账本里根本不会出现它）。
         val batchId = ledger.newBatchId(SyncLedgerTaskType.INDICATOR)
@@ -154,7 +341,7 @@ class StockIndicatorFullSyncService(
         val started = synchronized(lifecycleLock) {
             if (!running.compareAndSet(false, true)) {
                 throw BizException.conflict(
-                    "关键指标(v2)全量同步正在执行中（已处理 ${doneCount.get()}/$totalPeriods 期，" +
+                    "关键指标(v2)同步正在执行中（模式 ${runMode ?: "-"}，已处理 ${doneCount.get()}/$totalPeriods 期，" +
                         "当前 ${currentPeriod ?: "-"}），请先停止或等待本次结束"
                 )
             }
@@ -172,6 +359,10 @@ class StockIndicatorFullSyncService(
             windowStart = plan.start.format(COMPACT)
             windowEnd = plan.end.format(COMPACT)
             totalPeriods = plan.periods.size
+            runMode = plan.mode
+            basePeriods = plan.basePeriods
+            gapPeriods = plan.gapPeriods
+            watermarkPeriod = plan.watermark
             startedAt = LocalDateTime.now()
             finishedAt = null
             runStartedAtMs = System.currentTimeMillis()
@@ -193,8 +384,9 @@ class StockIndicatorFullSyncService(
         }
 
         log.info(
-            "关键指标(v2)全量同步已提交 区间={}~{} 共{}期",
-            plan.start, plan.end, plan.periods.size
+            "关键指标(v2)同步已提交 模式={} 区间={}~{} 共{}期 基础重刷={} 缺口={} 水位={}",
+            plan.mode, plan.start, plan.end, plan.periods.size,
+            plan.basePeriods, plan.gapPeriods, plan.watermark ?: "-"
         )
         return started
     }
@@ -234,6 +426,10 @@ class StockIndicatorFullSyncService(
             startDate = windowStart,
             endDate = windowEnd,
             totalPeriods = totalPeriods,
+            mode = runMode,
+            basePeriods = basePeriods,
+            gapPeriods = gapPeriods,
+            watermarkPeriod = watermarkPeriod,
             donePeriods = doneCount.get(),
             failedPeriods = failedCount.get(),
             emptyPeriods = emptyCount.get(),
@@ -346,8 +542,21 @@ class StockIndicatorFullSyncService(
         }
     }
 
-    /** 区间 + 展开后的报告期列表 */
-    private data class PeriodPlan(val start: LocalDate, val end: LocalDate, val periods: List<String>)
+    /**
+     * 区间 + 展开后的报告期列表 + 本轮窗口的来源信息。
+     *
+     * 后几个字段只用于快照展示（「这一轮为什么跑了 6 期」），不参与执行逻辑 ——
+     * 把它们挂在 plan 上而不是做成可变字段，是为了让 launch 只有一处写快照来源。
+     */
+    private data class PeriodPlan(
+        val start: LocalDate,
+        val end: LocalDate,
+        val periods: List<String>,
+        val mode: String = MODE_FULL,
+        val basePeriods: Int = 0,
+        val gapPeriods: Int = 0,
+        val watermark: String? = null
+    )
 
     /**
      * 把用户给的日期区间展开成报告期列表（YYYYMMDD 字符串，升序）。
@@ -404,6 +613,92 @@ class StockIndicatorFullSyncService(
         YearMonth.of(year, quarter * 3 + 3).atEndOfMonth()
 
     /**
+     * 「今天及以前」的最后一个季度末 —— 增量窗口的锚点。
+     *
+     * 不能直接用 [quarterEndOf] 算出当季再取，因为当季可能还没结束：
+     * 今天 2026-12-09 落在 Q4 中间，12-31 还没到，上游不可能有这一期数据。
+     * 这里往下退到第一个 <= today 的季度末，也就是 2026-09-30。
+     */
+    private fun latestQuarterEndOnOrBefore(date: LocalDate): LocalDate {
+        var year = date.year
+        var quarter = (date.monthValue - 1) / 3
+        var candidate = quarterEndOf(year, quarter)
+        while (candidate.isAfter(date)) {
+            quarter--
+            if (quarter < 0) {
+                quarter = 3
+                year--
+            }
+            candidate = quarterEndOf(year, quarter)
+        }
+        return candidate
+    }
+
+    /**
+     * 以 [anchor]（必须是季度末）为终点，往前取 [count] 个季度末，**升序**返回。
+     *
+     * 返回升序而不是「新的在前」，是为了和 [runLoop] 的推进方向保持一致：
+     * 循环从窗口最老的一期开始往后跑，中途被 stop 或失败中断时，
+     * 已落库的永远是「较早的那一段」，与 full 接口「从 startDate 往后推进」的语义相同。
+     */
+    private fun lastNQuarterEnds(anchor: LocalDate, count: Int): List<LocalDate> {
+        val result = ArrayList<LocalDate>(count)
+        var year = anchor.year
+        var quarter = (anchor.monthValue - 1) / 3
+        repeat(count) {
+            result.add(quarterEndOf(year, quarter))
+            quarter--
+            if (quarter < 0) {
+                quarter = 3
+                year--
+            }
+        }
+        // repeat 内是从新到旧追加，这里翻回升序
+        return result.asReversed()
+    }
+
+    /** 两个季度末之间隔了几期：2025-09-30 → 2026-09-30 得 4 */
+    private fun quartersBetween(from: LocalDate, to: LocalDate): Int {
+        val months = (to.year * 12 + to.monthValue) - (from.year * 12 + from.monthValue)
+        return months / 3
+    }
+
+    /**
+     * 增量期数入参：不传默认 [DEFAULT_LOOKBACK_PERIODS]；传了必须落在 [MIN_LOOKBACK]~[MAX_LOOKBACK]。
+     *
+     * 上限定 5 不是随意取的：单期 20~25 秒，5 期约 2 分钟，
+     * 是「日常增量」能接受的量级；再往上就该走 full 接口并接受十几分钟的耗时。
+     * 下限定 2 是因为最新一期在披露期内行数仍在增长（实测 2026-09-30 到 12-08 还有新公告），
+     * 只刷 1 期会漏掉上一期的补披露与追溯调整。
+     */
+    private fun normalizeLookback(value: Int?): Int {
+        if (value == null) return DEFAULT_LOOKBACK_PERIODS
+        if (value < MIN_LOOKBACK || value > MAX_LOOKBACK) {
+            throw BizException.badRequest(
+                "lookbackPeriods 取值范围 $MIN_LOOKBACK~$MAX_LOOKBACK（不传默认 $DEFAULT_LOOKBACK_PERIODS），当前 $value"
+            )
+        }
+        return value
+    }
+
+    /**
+     * 缺口上限：不传默认 [DEFAULT_GAP_PERIODS] 期，范围 1~[MAX_GAP_LIMIT]。
+     *
+     * 上限定 40 期而不是 47：真到「从 2015 补起」的量级（47 期、约 17 分钟），
+     * 全量接口更合适 —— 它还能顺手把区间起点写清楚。上限只是给「差十几期」留余地。
+     * 每期约 20~25 秒，12 期约 4 分钟，这是「日常增量」能接受的量级。
+     */
+    private fun normalizeGapLimit(value: Int?): Int {
+        if (value == null) return DEFAULT_GAP_PERIODS
+        if (value < MIN_GAP_LIMIT || value > MAX_GAP_LIMIT) {
+            throw BizException.badRequest(
+                "maxGapPeriods 取值范围 $MIN_GAP_LIMIT~$MAX_GAP_LIMIT（不传默认 $DEFAULT_GAP_PERIODS），当前 $value"
+            )
+        }
+        return value
+    }
+
+    /**
      * 日期入参：空视为不传；同时接受 yyyy-MM-dd 和 yyyyMMdd。
      *
      * 两种格式都收，是因为 v1 的接口一律 yyyy-MM-dd，而 tushare 的 period 是 yyyyMMdd，
@@ -447,6 +742,15 @@ class StockIndicatorFullSyncService(
         const val STATE_RUNNING = "RUNNING"
         const val STATE_STOPPING = "STOPPING"
 
+        /** 窗口来源：日期区间（full 接口） */
+        const val MODE_FULL = "FULL"
+
+        /** 窗口来源：手工指定单期 */
+        const val MODE_PERIOD = "PERIOD"
+
+        /** 窗口来源：账本水位自动推算 */
+        const val MODE_AUTO = "AUTO"
+
         const val STOP_REASON_FINISHED = "FINISHED"
         const val STOP_REASON_STOPPED = "STOPPED"
         const val STOP_REASON_FAILED = "FAILED"
@@ -460,5 +764,38 @@ class StockIndicatorFullSyncService(
 
         /** 失败原因对外文案的最大长度 */
         const val MAX_ERROR_LENGTH = 200
+
+        /** 增量刷新默认重刷期数 */
+        const val DEFAULT_LOOKBACK_PERIODS = 2
+
+        /** 增量刷新期数下限：只刷 1 期会漏掉上一期的补披露与追溯调整 */
+        const val MIN_LOOKBACK = 2
+
+        /** 增量刷新期数上限：5 期约 2 分钟，再往上应改用 full 接口 */
+        const val MAX_LOOKBACK = 5
+
+        /** 自动补缺口：默认最多补 12 期（约 4 分钟） */
+        const val DEFAULT_GAP_PERIODS = 12
+
+        const val MIN_GAP_LIMIT = 1
+
+        /** 自动补缺口上限：40 期，再多就该走 full 接口 */
+        const val MAX_GAP_LIMIT = 40
+
+        /**
+         * 判定「这一期库里真有数据」的最低行数。
+         *
+         * 实测单期全市场 2015 年约 2800 行、近年约 5600 行，正常期不可能低于 1000；
+         * 空壳期（上游截断 / 落库中断）会是 0 到几十行。1000 这个阈值离两头都很远。
+         */
+        const val MIN_PERIOD_ROWS = 1_000L
+
+        /**
+         * 缺口扫描「连续几期已覆盖」才停。
+         *
+         * 连续两期而不是一期：单期有数据只能证明这一期在，更老的那期可能被误删。
+         * 多扫一期只多花 20 秒，漏一期要用 full 补十几分钟。
+         */
+        const val CONFIRM_STREAK = 2
     }
 }

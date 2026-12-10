@@ -71,4 +71,13 @@
         SELECT COUNT(*) FROM stock_code_name_v2
     </select>
 
+    <!--
+      合计同步的循环名单。ORDER BY ts_code 让两轮遍历顺序一致：
+      断点续跑、进度描述（「已处理 3000/5583」）、失败排查都依赖这个稳定性。
+      只取一列，不 SELECT *：这一轮用不到名称/行业等字段。
+    -->
+    <select id="selectAllTsCodes" resultType="java.lang.String">
+        SELECT ts_code FROM stock_code_name_v2 ORDER BY ts_code
+    </select>
+
 </mapper>

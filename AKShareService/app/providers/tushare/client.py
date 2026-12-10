@@ -90,22 +90,25 @@ class DividendParams:
     imp_ann_date: str | None = None         # 实施公告日，YYYYMMDD
 
 
-# tushare daily 单次返回行数上限（官方文档：单次最大 6000 条记录）。
-# 实测不带任何条件返回最近一个交易日全市场是 5579 行，仍在阈值内；跨多日区间会被截断。
-DAILY_ROW_LIMIT = 6000
+# tushare daily_basic 单次返回行数上限（官方文档：单次最大 6000 条记录）。
+# 实测：单个交易日全市场 5580 行（未触顶）；跨 2 天以上的全市场区间直接返回 6000 行并被截断。
+DAILY_BASIC_ROW_LIMIT = 6000
 
 
 @dataclass
-class DailyParams:
-    """tushare daily 接口（日线行情）的查询参数。
+class DailyBasicParams:
+    """tushare daily_basic 接口（每日指标）的查询参数。
+
+    这个接口返回的是「每日估值/股本/换手」类指标（收盘价 + PE/PB/PS/股息率/股本/市值），
+    不是日线的开高低收 —— 要开高低收/成交量额请用 daily 接口。
 
     实测行为：
-      - 四个参数全不传：返回**最近一个交易日 × 全市场**（5579 行），是合法用法，
-        正好对应「同步当日行情」，所以服务层不拦这种调用。
-      - trade_date 传非交易日：返回空表（不报错），由调用方判断。
-      - ts_code + trade_date：返回 1 行；ts_code + 区间：返回该股区间内的日线。
-    取值 None / 空串表示该条件不参与过滤。取值说明对照 tushare 官方文档 daily：
-      - ts_code：TS 股票代码，如 600519.SH
+      - 四个参数全不传：返回**最近一个交易日 × 全市场**（5580 行），是合法用法；
+      - trade_date 传非交易日：返回空表（不报错），由调用方判断；
+      - 只传 ts_code 不传日期：**只返回最近 1 个交易日**（不是全历史！），要历史必须给区间；
+      - ts_code + start/end_date：返回该股区间内的每日指标。
+    取值 None / 空串表示该条件不参与过滤。取值说明对照 tushare 官方文档 daily_basic：
+      - ts_code：TS 股票代码，如 600519.SH（与 trade_date 二选一）
       - trade_date：交易日期，YYYYMMDD（单日）
       - start_date / end_date：交易日期区间，YYYYMMDD
     """
@@ -231,12 +234,15 @@ class TuShareClient:
 
         return df
 
-    # 日线行情（tushare daily）：单日全市场、单只股票区间、或不传条件取最近交易日
-    def fetch_daily(self, params: DailyParams) -> pd.DataFrame:
-        """调用 tushare daily 接口，返回原始 DataFrame。
+    # 每日指标（tushare daily_basic）：单日全市场、单只股票区间、或不传条件取最近交易日
+    def fetch_daily_basic(self, params: DailyBasicParams) -> pd.DataFrame:
+        """调用 tushare daily_basic 接口，返回原始 DataFrame。
 
-        一行 = 一只股票的一个交易日。不传任何条件时上游返回最近一个交易日全市场，
-        非交易日查询返回空表 —— 两者都属于合法结果，所以只有 df 为 None 才算失败。
+        一行 = 一只股票的一个交易日，返回收盘价 + 换手率/量比/PE/PB/PS/股息率/股本/市值。
+        不传任何条件时上游返回最近一个交易日全市场，非交易日查询返回空表 ——
+        两者都属于合法结果，所以只有 df 为 None 才算失败。
+
+        注意：只传 ts_code 而不给日期时，上游只返回**最近 1 个交易日**，不是全历史。
         """
         # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
         kwargs = {
@@ -246,12 +252,12 @@ class TuShareClient:
         }
 
         try:
-            df: pd.DataFrame = self._pro.daily(**kwargs)
+            df: pd.DataFrame = self._pro.daily_basic(**kwargs)
         except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
-            raise TuShareClientError(f"tushare 查询日线行情失败：{exc}") from exc
+            raise TuShareClientError(f"tushare 查询每日指标失败：{exc}") from exc
 
         if df is None:
-            raise TuShareClientError("tushare 未返回日线行情数据")
+            raise TuShareClientError("tushare 未返回每日指标数据")
 
         return df
 
