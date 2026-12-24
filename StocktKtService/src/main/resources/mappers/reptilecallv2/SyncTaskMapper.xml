@@ -1,0 +1,186 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  sync_task_v2 的 Mapper SQL。
+  namespace 必须等于接口全限定名；resultMap 显式映射每一列（项目没开 map-underscore-to-camel-case）。
+  可空列全部显式 jdbcType：项目没开 jdbcTypeForNull，漏写时 MyBatis 会退化成 JdbcType.OTHER。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskMapper">
+
+    <resultMap id="SyncTaskResultMap" type="com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskEntity">
+        <id property="id" column="id"/>
+        <result property="taskNo" column="task_no"/>
+        <result property="taskName" column="task_name"/>
+        <result property="taskType" column="task_type"/>
+        <result property="syncMode" column="sync_mode"/>
+        <result property="status" column="status"/>
+        <result property="idempotencyKey" column="idempotency_key"/>
+        <result property="paramsJson" column="params_json"/>
+        <result property="dataStartDate" column="data_start_date"/>
+        <result property="dataEndDate" column="data_end_date"/>
+        <result property="advanceCheckpoint" column="advance_checkpoint"/>
+        <result property="retryOfTaskId" column="retry_of_task_id"/>
+        <result property="detailCount" column="detail_count"/>
+        <result property="successCount" column="success_count"/>
+        <result property="emptyCount" column="empty_count"/>
+        <result property="failedCount" column="failed_count"/>
+        <result property="totalRows" column="total_rows"/>
+        <result property="savedRows" column="saved_rows"/>
+        <result property="skippedRows" column="skipped_rows"/>
+        <result property="attemptCount" column="attempt_count"/>
+        <result property="errorMsg" column="error_msg"/>
+        <result property="startedAt" column="started_at"/>
+        <result property="finishedAt" column="finished_at"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id, task_no, task_name, task_type, sync_mode, status, idempotency_key, params_json,
+        data_start_date, data_end_date, advance_checkpoint, retry_of_task_id,
+        detail_count, success_count, empty_count, failed_count,
+        total_rows, saved_rows, skipped_rows, attempt_count, error_msg,
+        started_at, finished_at, created_at, updated_at
+    </sql>
+
+    <!--
+      创建任务时写 detail_count（明细已展开的总数，创建时就知道），其余计数/时间走库默认值。
+      id 自增回填到 entity.id：创建出来后要拿它批量插明细行。
+    -->
+    <insert id="insert" useGeneratedKeys="true" keyProperty="id" keyColumn="id">
+        INSERT INTO sync_task_v2
+        (task_no, task_name, task_type, sync_mode, status, params_json,
+         data_start_date, data_end_date, advance_checkpoint, retry_of_task_id, detail_count)
+        VALUES
+        (#{taskNo,jdbcType=VARCHAR},
+         #{taskName,jdbcType=VARCHAR},
+         #{taskType,jdbcType=VARCHAR},
+         #{syncMode,jdbcType=VARCHAR},
+         #{status,jdbcType=VARCHAR},
+         #{paramsJson,jdbcType=VARCHAR},
+         #{dataStartDate,jdbcType=DATE},
+         #{dataEndDate,jdbcType=DATE},
+         #{advanceCheckpoint,jdbcType=INTEGER},
+         #{retryOfTaskId,jdbcType=BIGINT},
+         #{detailCount,jdbcType=INTEGER})
+    </insert>
+
+    <select id="selectById" resultMap="SyncTaskResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_v2
+        WHERE id = #{id,jdbcType=BIGINT}
+    </select>
+
+    <select id="selectByTaskNo" resultMap="SyncTaskResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_v2
+        WHERE task_no = #{taskNo,jdbcType=VARCHAR}
+    </select>
+
+    <select id="selectByStatus" resultMap="SyncTaskResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_v2
+        WHERE status = #{status,jdbcType=VARCHAR}
+        ORDER BY id
+    </select>
+
+    <!-- 列表过滤条件（selectRecent 与 countRecent 共用，保证总数与数据口径一致） -->
+    <sql id="RecentFilter">
+        <where>
+            <if test="status != null and status != ''">
+                AND status = #{status,jdbcType=VARCHAR}
+            </if>
+            <if test="taskType != null and taskType != ''">
+                AND task_type = #{taskType,jdbcType=VARCHAR}
+            </if>
+            <!-- 创建时间过滤：from 闭区间、to 右开区间（日期类型的 to 由调用方按次日 00:00:00 传入） -->
+            <if test="createTimeFrom != null">
+                AND created_at &gt;= #{createTimeFrom,jdbcType=TIMESTAMP}
+            </if>
+            <if test="createTimeTo != null">
+                AND created_at &lt; #{createTimeTo,jdbcType=TIMESTAMP}
+            </if>
+        </where>
+    </sql>
+
+    <select id="selectRecent" resultMap="SyncTaskResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_v2
+        <include refid="RecentFilter"/>
+        ORDER BY id DESC
+        LIMIT #{limit,jdbcType=INTEGER} OFFSET #{offset,jdbcType=INTEGER}
+    </select>
+
+    <select id="countRecent" resultType="java.lang.Long">
+        SELECT COUNT(*)
+        FROM sync_task_v2
+        <include refid="RecentFilter"/>
+    </select>
+
+    <!--
+      领取任务：只允许从 PENDING / PAUSED / 遗留的 RUNNING 进入 RUNNING。
+      遗留 RUNNING（进程被杀）再次 start 时也走这里，attempt_count 随之 +1。
+    -->
+    <update id="markRunning">
+        UPDATE sync_task_v2
+        SET status = 'RUNNING',
+            started_at = #{startedAt,jdbcType=TIMESTAMP},
+            finished_at = NULL,
+            error_msg = NULL,
+            attempt_count = attempt_count + 1
+        WHERE id = #{id,jdbcType=BIGINT}
+          AND status IN ('PENDING', 'PAUSED', 'RUNNING')
+    </update>
+
+    <update id="markFinished">
+        UPDATE sync_task_v2
+        SET status = #{status,jdbcType=VARCHAR},
+            finished_at = #{finishedAt,jdbcType=TIMESTAMP},
+            error_msg = #{errorMsg,jdbcType=VARCHAR}
+        WHERE id = #{id,jdbcType=BIGINT}
+    </update>
+
+    <update id="addProgress">
+        UPDATE sync_task_v2
+        SET success_count = success_count + #{successDelta,jdbcType=INTEGER},
+            empty_count = empty_count + #{emptyDelta,jdbcType=INTEGER},
+            failed_count = failed_count + #{failedDelta,jdbcType=INTEGER},
+            total_rows = total_rows + #{totalRowsDelta,jdbcType=BIGINT},
+            saved_rows = saved_rows + #{savedRowsDelta,jdbcType=BIGINT},
+            skipped_rows = skipped_rows + #{skippedRowsDelta,jdbcType=BIGINT}
+        WHERE id = #{id,jdbcType=BIGINT}
+    </update>
+
+    <!--
+      收尾重算：以明细表为权威源重新汇总全部计数（包含 total/saved/skipped 行数）。
+      任务执行中靠 addProgress 实时累加；收尾重算一次，就算前面有漏加/重加也会被纠正。
+      LEFT JOIN 派生表：没有明细时也能落到 0；UPDATE 目标表是 sync_task_v2，子查询读明细表，不冲突。
+    -->
+    <update id="recomputeCounters">
+        UPDATE sync_task_v2 t
+        LEFT JOIN (
+            SELECT task_id,
+                   COUNT(*) AS cnt,
+                   COALESCE(SUM(CASE WHEN status = 'SUCCESS' THEN 1 ELSE 0 END), 0) AS success_cnt,
+                   COALESCE(SUM(CASE WHEN status = 'EMPTY' THEN 1 ELSE 0 END), 0) AS empty_cnt,
+                   COALESCE(SUM(CASE WHEN status = 'FAILED' THEN 1 ELSE 0 END), 0) AS failed_cnt,
+                   COALESCE(SUM(total_rows), 0) AS total_rows_sum,
+                   COALESCE(SUM(saved_rows), 0) AS saved_rows_sum,
+                   COALESCE(SUM(skipped_rows), 0) AS skipped_rows_sum
+            FROM sync_task_detail_v2
+            WHERE task_id = #{id,jdbcType=BIGINT}
+            GROUP BY task_id
+        ) d ON d.task_id = t.id
+        SET t.detail_count = COALESCE(d.cnt, 0),
+            t.success_count = COALESCE(d.success_cnt, 0),
+            t.empty_count = COALESCE(d.empty_cnt, 0),
+            t.failed_count = COALESCE(d.failed_cnt, 0),
+            t.total_rows = COALESCE(d.total_rows_sum, 0),
+            t.saved_rows = COALESCE(d.saved_rows_sum, 0),
+            t.skipped_rows = COALESCE(d.skipped_rows_sum, 0)
+        WHERE t.id = #{id,jdbcType=BIGINT}
+    </update>
+
+</mapper>

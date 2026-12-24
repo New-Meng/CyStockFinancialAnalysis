@@ -6,7 +6,7 @@ import org.springframework.scheduling.concurrent.ThreadPoolTaskExecutor
 import java.util.concurrent.ThreadPoolExecutor
 
 /**
- * 后台长任务专用线程池（批量同步 / 关键指标 v2 全量）。
+ * 后台长任务专用线程池（v1 批量同步）。
  *
  * 为什么必须独立，不能借用 Spring 默认的调度线程池：
  * 1. **@Scheduled 的池默认只有 1 个线程**。批次要跑 25 分钟，如果它直接在这个池里跑，
@@ -18,9 +18,6 @@ import java.util.concurrent.ThreadPoolExecutor
  * 队列留 1、拒绝策略 Abort，配合业务侧的 running 标志——
  * 正常情况下第二个任务根本提交不进来（被 409 挡住），
  * 万一漏过去也会在建队时抛异常，而不是静默排队等 25 分钟。
- *
- * 两个池**不共用**：批量同步一轮可能跑几小时，占着池子时关键指标全量要么被 Abort 拒绝、
- * 要么排在它后面等几个小时，两种表现都很糟。各占一个线程，互不阻塞。
  */
 @Configuration
 class BatchExecutorConfig {
@@ -42,72 +39,21 @@ class BatchExecutorConfig {
     }
 
     /**
-     * 关键指标 v2 全量逐期同步专用。
+     * 全量同步任务（v2）的后台执行线程池。
      *
-     * 同样单线程：一次只跑一期，期与期之间本来就有间隔，加线程不会更快，
-     * 只会让同一个上游接口被并发打。
+     * 与 v1 批量同步池分开：两套任务体系互不阻塞（v1 跑 25 分钟时 v2 任务仍能提交）。
+     * 同样 core=max=1、队列 1、AbortPolicy：全局同一时刻只允许一个任务在跑（由 SyncTaskService 的
+     * 占位检查挡住第二个），上游是爬虫服务，并发没有收益。
      */
-    @Bean(name = [STOCK_INDICATOR_EXECUTOR])
-    fun stockIndicatorExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
+    @Bean(name = [SYNC_TASK_EXECUTOR])
+    fun syncTaskExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
         corePoolSize = 1
         maxPoolSize = 1
         queueCapacity = 1
-        setThreadNamePrefix("stock-indicator-")
+        setThreadNamePrefix("sync-task-")
         setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
-
-        // 停机时让当前这一期跑完（单期自带 20s 读超时兜底）。
-        // 被硬中断也无害：那一期是幂等 upsert，重跑覆盖即可。
-        setWaitForTasksToCompleteOnShutdown(true)
-        setAwaitTerminationSeconds(30)
-        initialize()
-    }
-
-    /**
-     * v2 合计同步专用：循环 `stock_code_name_v2` 全表，逐股拉股东户数 / 分红送股。
-     *
-     * 又开一个池而不是复用的理由，和上面两个不共用是同一件事：
-     * 这一轮实测要跑约 1.5 小时（5583 只 × 2 类 = 11166 个单元，0.46s/单元）。
-     * 如果借指标那个池，指标全量在跑时这里会被 AbortPolicy 直接拒绝，
-     * 或者排一个多小时才能开始 —— 两种都很难向调用方解释。
-     *
-     * 仍然是单线程 + 队列 1 + AbortPolicy：上游是爬虫，并发只会更容易被限流，
-     * 而且这里本来就没什么可并行的（瓶颈在等上游返回）。
-     */
-    @Bean(name = [STOCK_ALL_EXECUTOR])
-    fun stockAllExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
-        corePoolSize = 1
-        maxPoolSize = 1
-        queueCapacity = 1
-        setThreadNamePrefix("stock-all-")
-        setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
-
-        // 停机时让「当前这一只股票」跑完，最坏多等一次读超时（20s）。
-        // 被硬中断也无害：断点续跑靠账本，下次传同一个 batchId 就从没成功的继续。
-        setWaitForTasksToCompleteOnShutdown(true)
-        setAwaitTerminationSeconds(30)
-        initialize()
-    }
-
-    /**
-     * v2 增量同步（按公告日）专用。
-     *
-     * 为什么不和合计同步共用：增量是「每天跑一次、10 秒级」的高频任务，
-     * 合计同步一跑就是 1.5 小时。共用的话，增量提交进来会被 AbortPolicy 直接拒绝，
-     * 或者排在合计同步后面等一个多小时 —— 而增量恰恰是「合计同步在跑」时最该能跑的那个
-     * （补当天的公告不该被历史回填挡住）。
-     *
-     * 单线程 + 队列 1 + AbortPolicy 与其它池一致：上游是爬虫，并发只会更容易被限流。
-     */
-    @Bean(name = [STOCK_INCREMENTAL_EXECUTOR])
-    fun stockIncrementalExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
-        corePoolSize = 1
-        maxPoolSize = 1
-        queueCapacity = 1
-        setThreadNamePrefix("stock-incremental-")
-        setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
-
-        // 停机时让当前「日期 × 维度」跑完，最坏多等一次读超时（20s）。
-        // 被硬中断也无害：账本按天记账，下次调用会重跑没成功的天。
+        // 停机时让当前那条明细收尾（HTTP 自带 60s 读超时）；真被中断也无害：
+        // 那条明细停在 RUNNING，下次 start 会重置为 PENDING 重新领取。
         setWaitForTasksToCompleteOnShutdown(true)
         setAwaitTerminationSeconds(30)
         initialize()
@@ -115,8 +61,6 @@ class BatchExecutorConfig {
 
     companion object {
         const val STOCK_BATCH_EXECUTOR = "stockBatchExecutor"
-        const val STOCK_INDICATOR_EXECUTOR = "stockIndicatorExecutor"
-        const val STOCK_ALL_EXECUTOR = "stockAllExecutor"
-        const val STOCK_INCREMENTAL_EXECUTOR = "stockIncrementalExecutor"
+        const val SYNC_TASK_EXECUTOR = "syncTaskExecutor"
     }
 }

@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  sync_checkpoint_v2 的 Mapper SQL：水位线单调推进。
+  赋值顺序是硬约束（MySQL 按从左到右求值）：
+    last_task_id 必须写在 cursor_date 前面，否则它看到的是已更新的 cursor_date，
+    乱序完成的旧任务会把 last_task_id 抢走；
+    ">=" 和 "<" 在 XML 里必须写成 &gt;= 与 &lt;。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncCheckpointMapper">
+
+    <insert id="upsert">
+        INSERT INTO sync_checkpoint_v2
+        (data_type, scope_key, cursor_name, cursor_date, last_success_at, last_task_id)
+        VALUES
+        (#{dataType,jdbcType=VARCHAR},
+         #{scopeKey,jdbcType=VARCHAR},
+         #{cursorName,jdbcType=VARCHAR},
+         #{cursorDate,jdbcType=DATE},
+         #{lastSuccessAt,jdbcType=TIMESTAMP},
+         #{lastTaskId,jdbcType=BIGINT})
+        ON DUPLICATE KEY UPDATE
+        last_success_at = VALUES(last_success_at),
+        last_task_id = CASE
+            WHEN VALUES(cursor_date) IS NOT NULL
+                 AND (cursor_date IS NULL OR VALUES(cursor_date) &gt;= cursor_date)
+            THEN VALUES(last_task_id)
+            ELSE last_task_id
+        END,
+        cursor_date = CASE
+            WHEN VALUES(cursor_date) IS NULL THEN cursor_date
+            WHEN cursor_date IS NULL OR cursor_date &lt; VALUES(cursor_date) THEN VALUES(cursor_date)
+            ELSE cursor_date
+        END
+    </insert>
+
+</mapper>

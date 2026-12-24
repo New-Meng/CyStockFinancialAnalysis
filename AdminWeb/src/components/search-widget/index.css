@@ -1,0 +1,47 @@
+.search-widget {
+  padding: 18px 20px 16px;
+  background: #ffffff;
+  border-radius: 12px;
+  box-shadow: 0 4px 18px rgba(124, 58, 237, 0.06);
+}
+
+.search-widget .ant-form-item {
+  margin-bottom: 0;
+}
+
+.search-widget .ant-form-item-label {
+  padding-bottom: 4px !important;
+}
+
+.search-widget .ant-form-item-label > label {
+  height: auto;
+  color: #6b6480;
+  font-size: 13px;
+}
+
+.search-widget .ant-picker {
+  width: 100%;
+}
+
+/* 操作按钮区：在搜索条件下方独立成行，靠右排列，按钮多时自动换行 */
+.search-widget__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid #f3eefb;
+}
+
+/* 自定义按钮预留位 */
+.search-widget__extra {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-left: 4px;
+  padding-left: 12px;
+  border-left: 1px solid #ece5f8;
+}

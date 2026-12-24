@@ -156,7 +156,7 @@ class TuShareClient:
         # token 优先取显式入参，其次取配置（.env 的 TUSHARE_TOKEN），都没传则交给 tushare 读环境变量
         self._pro = ts.pro_api(token or settings.tushare_token)
         # 三方的tushare pro 服务，如果不需要，可以默认注释掉这行
-        self._pro._DataApi__http_url = "https://quantdata888.duckdns.org"
+        self._pro._DataApi__http_url = "http://data.000666.download/dataapi"
 
     # 获取股票列表数据
     def fetch_get_stock_name_code(

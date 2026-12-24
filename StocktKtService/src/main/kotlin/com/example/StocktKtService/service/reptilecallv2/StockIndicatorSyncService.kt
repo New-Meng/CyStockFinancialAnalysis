@@ -4,7 +4,6 @@ import com.example.StocktKtService.client.reptilecallv2.AkshareClient
 import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecall.SyncResult
-import com.example.StocktKtService.model.reptilecallv2.SyncLedgerTaskType
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockFinancialIndicatorEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockFinancialIndicatorMapper
 import org.springframework.stereotype.Service
@@ -37,8 +36,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 @Service("stockIndicatorSyncServiceV2")
 class StockIndicatorSyncService(
     private val akshareClient: AkshareClient,
-    private val mapper: StockFinancialIndicatorMapper,
-    private val ledger: SyncLedgerService
+    private val mapper: StockFinancialIndicatorMapper
 ) {
 
     private val log = logger()
@@ -47,10 +45,7 @@ class StockIndicatorSyncService(
      * 单机互斥标记：一次同步是一个期限的全市场数据（约 7000 行 / 16MB），
      * 重复触发只会放大上游压力，并让两个事务批次交替写同一批主键。
      *
-     * 由两条链路共享：单期接口（自己在方法入口抢放）和全量循环
-     * （StockIndicatorFullSyncService 在整轮开始前抢、整轮结束后放）。
-     * 共享而不是各用一把，是为了让「全量在跑时手工补一期」直接被 409 挡住——
-     * 两条链路会打同一个上游接口、upsert 同一批主键。
+     * 单期接口自己在方法入口抢放，避免并发重复触发同一批全市场数据。
      *
      * 刻意用**独立**的标记而不是复用 v1 的：v1 与 v2 是两张表、两个上游接口，
      * 同时跑互不干扰。仅对单实例有效，多实例部署要换分布式锁。
@@ -99,56 +94,17 @@ class StockIndicatorSyncService(
         }
 
         if (!tryAcquire()) {
-            throw BizException.conflict("关键指标(v2)同步正在执行中（可能是一次全量同步），请稍后再试")
+            throw BizException.conflict("关键指标(v2)同步正在执行中，请稍后再试")
         }
         try {
-            // 记账 + 502 重试一次都在这层：单期接口与全量循环共用同一套语义。
-            // 单股走独立维度（task_key = tsCode[|期号]），不与「一期全市场」混在同一个 task_type 里，
-            // 否则增量水位查询「这一期全市场跑过没有」会命中单股的记录。
-            val taskType = if (reqTsCode != null) SyncLedgerTaskType.INDICATOR_STOCK else SyncLedgerTaskType.INDICATOR
-            val taskKey = if (reqTsCode != null) {
-                SyncLedgerService.keyOf(reqTsCode, reqPeriod, reqStartDate, reqEndDate, reqAnnDate)
-            } else {
-                reqPeriod ?: SyncLedgerService.keyOf(reqStartDate, reqEndDate, reqAnnDate)
-            }
-            return ledger.record(taskType = taskType, batchId = null, taskKey = taskKey) {
-                fetchAndSave(reqPeriod, reqStartDate, reqEndDate, reqAnnDate, reqTsCode)
-            }
+            return fetchAndSave(reqPeriod, reqStartDate, reqEndDate, reqAnnDate, reqTsCode)
         } finally {
             release()
         }
     }
 
     /**
-     * 单期同步，**无锁**：只给「全量逐期循环」用。
-     *
-     * 全量编排（StockIndicatorFullSyncService）在整轮开始前一次性 [tryAcquire]，
-     * 然后每期调这个方法；若这里再抢一次锁，会自己把自己 409 掉。
-     * 锁的持有者永远是外层，和 v1 的 StockFullSyncGuard.runAsOwner 是同一个思路。
-     *
-     * 记账在这一层做（而不是由编排层统一记）：这样「一期」就是账本里的一行，
-     * 上一轮哪几期失败了可以直接 SELECT 出来补，不用翻日志。
-     *
-     * @param period  报告期 YYYYMMDD，如 20250930
-     * @param batchId 全量编排传入的批次 id；单次调用传 null，由账本服务自生成
-     */
-    fun doSyncPeriod(period: String, batchId: String? = null): SyncResult {
-        val reqPeriod = requireCompactDate(period, "period")
-            ?: throw BizException.badRequest("period 不能为空，格式 YYYYMMDD，例如 20250930")
-        return ledger.record(
-            taskType = SyncLedgerTaskType.INDICATOR,
-            batchId = batchId,
-            taskKey = reqPeriod
-        ) {
-            fetchAndSave(reqPeriod, null, null, null)
-        }
-    }
-
-    /**
      * 占用「关键指标(v2)同步」这把单实例锁。
-     *
-     * 全量编排要跨线程、跨多期持有它，所以用 AtomicBoolean 而不是 synchronized：
-     * 抢锁的线程和放锁的线程不是同一个（HTTP 线程 submit、线程池线程跑完 release）。
      *
      * @return true = 抢到了；false = 已有同步在执行
      */

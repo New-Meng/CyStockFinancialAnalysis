@@ -3,7 +3,6 @@ package com.example.StocktKtService.service.reptilecallv2
 import com.example.StocktKtService.client.reptilecallv2.AkshareClient
 import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecall.SyncResult
-import com.example.StocktKtService.model.reptilecallv2.SyncLedgerTaskType
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockPriceDailyEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockPriceDailyMapper
 import org.springframework.stereotype.Service
@@ -39,8 +38,7 @@ import org.springframework.stereotype.Service
 @Service("stockPriceSyncServiceV2")
 class StockPriceSyncService(
     private val akshareClient: AkshareClient,
-    private val stockPriceDailyMapper: StockPriceDailyMapper,
-    private val ledger: SyncLedgerService
+    private val stockPriceDailyMapper: StockPriceDailyMapper
 ) {
 
     private val log = logger()
@@ -73,18 +71,10 @@ class StockPriceSyncService(
         val reqEndDate = CompactDate.require(endDate, "endDate")
         CompactDate.requireAscending(reqStartDate, reqEndDate, "startDate", "endDate")
 
-        // 校验留在记账之外：400 是调用方入参问题，记进账本只会制造噪音，
-        // 真正需要追溯的是「打过上游且失败了」的那些次。
-        return ledger.record(
-            taskType = SyncLedgerTaskType.PRICE_DAILY,
-            batchId = null,
-            taskKey = SyncLedgerService.keyOf(code, reqTradeDate, reqStartDate, reqEndDate)
-        ) {
-            doSyncStockPrice(code, reqTradeDate, reqStartDate, reqEndDate)
-        }
+        return doSyncStockPrice(code, reqTradeDate, reqStartDate, reqEndDate)
     }
 
-    /** 实际拉取与落库；入参已由 [syncStockPrice] 校验，记账与重试由账本服务包在外面 */
+    /** 实际拉取与落库；入参已由 [syncStockPrice] 校验 */
     private fun doSyncStockPrice(
         code: String?,
         reqTradeDate: String?,

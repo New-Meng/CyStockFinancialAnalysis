@@ -13,8 +13,7 @@ import java.time.format.DateTimeParseException
  * 复制三份的话，将来「要不要也支持 yyyy-MM-dd」这类改动会漏改其中一两个。
  *
  * 与 [StockIndicatorSyncService] 里那两个 private 方法的关系：功能等价，但那边是历史实现，
- * 这次没有顺手改它 —— 它已被全量逐期同步在跑，重构的收益不抵一次回归验证的成本。
- * 新代码统一走这里，等指标同步下次有别的改动时再合并。
+ * 这次没有顺手改它 —— 新代码统一走这里，等指标同步下次有别的改动时再合并。
  */
 internal object CompactDate {
 

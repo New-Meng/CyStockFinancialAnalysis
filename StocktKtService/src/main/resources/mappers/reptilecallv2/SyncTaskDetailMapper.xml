@@ -1,0 +1,124 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!-- sync_task_detail_v2 的 Mapper SQL；resultMap 显式映射，原因同 SyncTaskMapper.xml -->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskDetailMapper">
+
+    <resultMap id="SyncTaskDetailResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskDetailEntity">
+        <id property="id" column="id"/>
+        <result property="taskId" column="task_id"/>
+        <result property="bizKey" column="biz_key"/>
+        <result property="tsCode" column="ts_code"/>
+        <result property="bizDate" column="biz_date"/>
+        <result property="paramsJson" column="params_json"/>
+        <result property="status" column="status"/>
+        <result property="totalRows" column="total_rows"/>
+        <result property="savedRows" column="saved_rows"/>
+        <result property="skippedRows" column="skipped_rows"/>
+        <result property="costMs" column="cost_ms"/>
+        <result property="attemptCount" column="attempt_count"/>
+        <result property="errorMsg" column="error_msg"/>
+        <result property="startedAt" column="started_at"/>
+        <result property="finishedAt" column="finished_at"/>
+        <result property="createdAt" column="created_at"/>
+        <result property="updatedAt" column="updated_at"/>
+    </resultMap>
+
+    <sql id="Base_Column_List">
+        id, task_id, biz_key, ts_code, biz_date, params_json, status,
+        total_rows, saved_rows, skipped_rows, cost_ms, attempt_count, error_msg,
+        started_at, finished_at, created_at, updated_at
+    </sql>
+
+    <!--
+      批量插入明细：调用方按 500 条一批（5000+ 明细的股东户数/分红任务分 12 批写，避免单条 SQL 过长）。
+      只写业务键、定位列与入参快照；status 默认由库给 PENDING，计数/耗时/时间走默认值。
+      params_json 是 JSON 列：显式 jdbcType=VARCHAR，传合法 JSON 文本，MySQL 会校验格式。
+    -->
+    <insert id="insertBatch">
+        INSERT INTO sync_task_detail_v2
+        (task_id, biz_key, ts_code, biz_date, params_json, status)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (#{it.taskId,jdbcType=BIGINT},
+             #{it.bizKey,jdbcType=VARCHAR},
+             #{it.tsCode,jdbcType=VARCHAR},
+             #{it.bizDate,jdbcType=DATE},
+             #{it.paramsJson,jdbcType=VARCHAR},
+             #{it.status,jdbcType=VARCHAR})
+        </foreach>
+    </insert>
+
+    <select id="selectByTaskIdAndStatus" resultMap="SyncTaskDetailResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_detail_v2
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = #{status,jdbcType=VARCHAR}
+        ORDER BY id
+    </select>
+
+    <select id="selectFailedPage" resultMap="SyncTaskDetailResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM sync_task_detail_v2
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = 'FAILED'
+        ORDER BY id
+        LIMIT #{limit,jdbcType=INTEGER} OFFSET #{offset,jdbcType=INTEGER}
+    </select>
+
+    <select id="countFailedByTaskId" resultType="java.lang.Long">
+        SELECT COUNT(*)
+        FROM sync_task_detail_v2
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = 'FAILED'
+    </select>
+
+    <select id="countByTaskIdAndStatus" resultType="java.lang.Integer">
+        SELECT COUNT(*)
+        FROM sync_task_detail_v2
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = #{status,jdbcType=VARCHAR}
+    </select>
+
+    <!--
+      把停在 RUNNING 的明细重置回 PENDING（进程被杀/重启的恢复动作）：
+      保留 attempt_count（能看出重试过几次），仅恢复状态；下次 claim 会重写 started_at 与 error_msg。
+    -->
+    <update id="resetRunningToPending">
+        UPDATE sync_task_detail_v2
+        SET status = 'PENDING',
+            finished_at = NULL
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = 'RUNNING'
+    </update>
+
+    <!--
+      领取明细：WHERE status='PENDING' 是并发保护的落点——
+      affected=0 说明已被别的线程领取/状态已不是 PENDING，调用方直接跳过，不重复调上游。
+    -->
+    <update id="claimDetail">
+        UPDATE sync_task_detail_v2
+        SET status = 'RUNNING',
+            attempt_count = attempt_count + 1,
+            started_at = #{startedAt,jdbcType=TIMESTAMP},
+            finished_at = NULL,
+            error_msg = NULL
+        WHERE id = #{id,jdbcType=BIGINT}
+          AND status = 'PENDING'
+    </update>
+
+    <update id="finishDetail">
+        UPDATE sync_task_detail_v2
+        SET status = #{status,jdbcType=VARCHAR},
+            total_rows = #{totalRows,jdbcType=INTEGER},
+            saved_rows = #{savedRows,jdbcType=INTEGER},
+            skipped_rows = #{skippedRows,jdbcType=INTEGER},
+            cost_ms = #{costMs,jdbcType=BIGINT},
+            error_msg = #{errorMsg,jdbcType=VARCHAR},
+            finished_at = #{finishedAt,jdbcType=TIMESTAMP}
+        WHERE id = #{id,jdbcType=BIGINT}
+    </update>
+
+</mapper>

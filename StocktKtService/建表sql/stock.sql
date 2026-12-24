@@ -598,52 +598,6 @@ CREATE TABLE IF NOT EXISTS `stock_share_out_bonus_v2`
 
 
 -- ============================================================================
--- v2 同步账本：一条记录 = 一次「同步动作」的结局
---
--- 记录粒度刻意定在「一次可独立重试的最小单元」，也就是用户口中的「期号」：
---   · 关键指标     一期一条           task_key = 20250930
---   · 日线行情     一次调用一条       task_key = 600519.SH|20261201|20261208
---   · 股东户数     一次调用一条       task_key = 600519.SH
---   · 分红送股     一次调用一条       task_key = 600519.SH|实施
--- 这样「指标全量跑到第 8 期挂了」在库里是 8 行而非 1 行，
--- 能直接 SELECT 出失败的期号去补，而不是翻日志找。
---
--- 为什么不复用 v1 的 stock_sync_task：
--- 那张表是「一只股票 × 一种任务」的长期水位线（last_success_at），
--- 语义是「这条链路整体成功过没有」；本表是逐次的执行流水，一次失败不改写历史成功。
--- 两者混用会让「昨天成功、今天失败」只能表达成一种状态，必然有一个是错的。
---
--- task_type 用字符串而不是 tinyint：新增任务只需要在 SyncLedgerTaskType 枚举里加一项，
--- 不改 DDL、不改 mapper —— 这是「方便扩展」的全部成本。
--- ============================================================================
-CREATE TABLE IF NOT EXISTS `stock_sync_ledger_v2`
-(
-    `id`           BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
-    `batch_id`     VARCHAR(40)     NOT NULL COMMENT '批次 id：一轮全量共享一个；单次调用自成一批',
-    `task_type`    VARCHAR(32)     NOT NULL COMMENT '任务类型：INDICATOR/SHAREHOLDER_TOTAL/SHARE_OUT_BONUS/PRICE_DAILY…',
-    `task_key`     VARCHAR(64)     NOT NULL DEFAULT '' COMMENT '期号/任务键：指标=报告期，其余=定位条件串',
-    `status`       VARCHAR(16)     NOT NULL COMMENT '结果：SUCCESS=有数据入库 / EMPTY=上游 0 行 / FAILED=最终失败',
-    `attempts`     TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '尝试次数：1=一次成功，2=重试过一次才成功或最终失败',
-    `total_rows`   INT             NOT NULL DEFAULT 0 COMMENT '上游原始行数',
-    `saved_rows`   INT             NOT NULL DEFAULT 0 COMMENT '入库行数',
-    `skipped_rows` INT             NOT NULL DEFAULT 0 COMMENT '跳过行数（脏行 + 重复行）',
-    `error_msg`    VARCHAR(500)             DEFAULT NULL COMMENT '失败原因，截断 500 字；成功为 NULL',
-    `started_at`   DATETIME        NOT NULL COMMENT '开始时间',
-    `finished_at`  DATETIME        NOT NULL COMMENT '结束时间',
-    `cost_ms`      INT             NOT NULL DEFAULT 0 COMMENT '总耗时（含重试等待）',
-    `created_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
-    `updated_at`   DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
-    PRIMARY KEY (`id`),
-    -- 同一批里同一任务同一期只该有一条：重试框架重复写时靠它覆盖而不是堆积
-    UNIQUE KEY `uk_batch_task_key` (`batch_id`, `task_type`, `task_key`),
-    -- 「上一轮哪些期失败了」：最常用的查询就是 (task_type, status) 反查
-    KEY `idx_task_status_time` (`task_type`, `status`, `finished_at`),
-    KEY `idx_batch` (`batch_id`)
-) ENGINE = InnoDB
-  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='v2 同步账本（逐次执行流水）';
-
-
--- ============================================================================
 -- 选股补索引（幂等，可反复执行）
 --
 -- 为什么单独一段 ALTER 而不是只改上面的 CREATE TABLE：
@@ -691,3 +645,163 @@ CALL `sp_add_index_if_absent`('stock_shareholder_total_v2',   'idx_end_ts_holder
 CALL `sp_add_index_if_absent`('stock_share_out_bonus_v2',     'idx_proc_ex',       '`div_proc`, `ex_date`');
 
 DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;
+
+
+-- ============================================================================
+-- 通用同步任务体系（三张表）：任务主表 / 任务明细表 / 同步检查点表
+--
+-- 为什么不用旧的 stock_sync_task：
+--   旧表是「每只股票 × 每类数据一行、覆盖式更新」的最近状态账本：没有任务号、没有历史、
+--   也没有把几千次上游调用拆开。实际同步里一次任务可能展开成几千个上游调用
+--   （历史股东户数 / 分红按股票逐只约 5500+ 次），任何一次超时只应重跑那一个调用，
+--   而不是整批重新来过。所以单拆三张表，各管一件事：
+--     sync_task_v2         一个同步任务（任务号、模式、数据窗口、总状态、汇总计数）
+--     sync_task_detail_v2  一个上游调用 = 一条明细（最小可重试单元，任务内几千行）
+--     sync_checkpoint_v2   每个数据域一条水位线（增量窗口的唯一输入）
+--
+-- 关键约定（改表/写代码前先看）：
+-- 1. 任务进度（跑到第几条）以明细表 status 为准，不写 checkpoint；checkpoint 只存数据水位线。
+--    执行时间（started_at / finished_at）与业务数据窗口（data_start_date / data_end_date）分列：
+--    补历史任务可能今天跑、覆盖的是 2015 年的数据，两者不能互相冒充。
+-- 2. 明细在任务创建时一次性展开（500 条一批批量插入）：detail_count 从开始就已知，
+--    「重跑失败」只是按 status='FAILED' 查出来，进度 / 重跑都不用再推算。
+-- 3. 明细五态：PENDING / RUNNING / SUCCESS / EMPTY / FAILED。
+--    EMPTY = 上游正常返回 0 行（非交易日、无公告、报告期未披露），不算失败、不参与重跑；
+--    单列出来是为了不让非交易日天天刷出 FAILED，也不让它冒充「有数据的成功」。
+-- 4. 只有任务整体 SUCCESS 才推进水位线；PARTIAL_SUCCESS / FAILED / CANCELED 一律不推进，
+--    否则失败的窗口会被下一轮增量当成「已同步」永久跳过。重跑任务继承原任务的 data_end_date，
+--    重跑全部成功后由重跑任务推进原窗口的水位。
+-- 5. 两种恢复动作不要混：
+--    续跑（resume）：进程中断导致明细停在 RUNNING → 同一任务把 RUNNING 明细重置为 PENDING 继续，任务号不变；
+--    重跑（retry）：已结束但有 FAILED 明细 → 新建任务（retry_of_task_id 指向原任务，只拷贝 FAILED 明细），
+--                  新任务号，原任务记录保持不动作为审计。
+-- 6. 明细执行不加事务包 HTTP（延续项目约定：20s 读超时不能占连接）；
+--    任务收尾（重算计数 + 总状态 + 推进水位线）是纯本地写，放同一个事务。
+-- 7. 表间不建物理外键，只靠 task_id / task_no 逻辑关联（与项目其它表一致）。
+--
+-- 五类数据域的明细拆分与水位口径（代码里按 task_type 分支）：
+--   STOCK_BASIC          全市场快照 1 次调用            → 1 条明细 biz_key=ALL
+--                        水位 cursor=SNAPSHOT，data_end_date=快照当天
+--   PRICE_DAILY          每日指标（daily_basic）按交易日 → 每个工作日 1 条 biz_key=DATE:yyyyMMdd
+--                        （非交易日上游返回空列表，记 EMPTY 不记 FAILED）
+--                        水位 cursor=TRADE_DATE，data_end_date=区间止（默认今天）
+--   FINANCIAL_INDICATOR  按报告期，一期约 7000 行（宽表）→ 每期 1 条 biz_key=PERIOD:yyyyMMdd
+--                        水位 cursor=END_DATE，data_end_date=最后季末（注意不是今天）
+--   SHAREHOLDER_TOTAL    全量：按股票逐只约 5600 次      → 每只 1 条 biz_key=TS:600519.SH
+--                        增量：按公告日逐日               → 每天 1 条 biz_key=ANN:yyyyMMdd
+--                        水位 cursor=ANN_DATE，data_end_date=公告已覆盖到的日期
+--   SHARE_OUT_BONUS      全量：按股票逐只约 5600 次      → 每只 1 条 biz_key=TS:600519.SH
+--                        增量：同一窗口双通道（ann_date + imp_ann_date）→ 每天 2 条
+--                              biz_key=ANN:yyyyMMdd / IMP:yyyyMMdd
+--                        水位 cursor=ANN_DATE，表示「两个通道都覆盖到该公告日」：
+--                        同一 (ts_code,end_date,div_proc) 从预案变实施只改 imp_ann_date 不改 ann_date，
+--                        只扫 ann_date 会漏掉状态推进，所以必须双通道都成功才推进。
+--   扩展新数据域时按同样思路：选「调用次数可控 + 失败重跑粒度合适」的最小单元做明细。
+-- ============================================================================
+
+-- 任务主表：一次同步 = 一行。task_no 是对外展示和重跑的唯一凭据（id 只在库内用）。
+-- task_name 是用户建任务时填的名称（纯展示/检索，不参与幂等）；状态多一个 PAUSED：
+-- 暂停是「保留未执行明细、下次 start 原任务续跑」，不是终态也不是取消。
+-- 幂等键 idempotency_key 只给定时任务用：唯一索引允许多个 NULL，手工任务不传可重复创建；
+-- 同一个「类型+窗口」的定时任务撞键时直接取已有任务，不会重复刷出上千次上游请求。
+CREATE TABLE IF NOT EXISTS `sync_task_v2`
+(
+    `id`                 BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `task_no`            VARCHAR(40)     NOT NULL COMMENT '业务任务号，唯一；格式如 HLD20261224185000-7F3A（域前缀+时间+随机），重跑/排障凭此查询',
+    `task_name`          VARCHAR(128)    NOT NULL COMMENT '任务名称（创建时必填）：给调用方展示/检索用，不参与幂等',
+    `task_type`          VARCHAR(32)     NOT NULL COMMENT '数据域：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS',
+    `sync_mode`          VARCHAR(16)     NOT NULL COMMENT '同步模式：FULL 全量 / INCREMENTAL 增量（水位到本次）/ RANGE 指定期间；重跑任务沿用原任务模式',
+    `status`             VARCHAR(16)     NOT NULL DEFAULT 'PENDING' COMMENT '任务状态：PENDING 待执行 / RUNNING 执行中 / PAUSED 已暂停（保留未执行明细，可再次开始续跑）/ SUCCESS 全部明细成功或空结果 / PARTIAL_SUCCESS 有成功也有失败 / FAILED 全部失败或任务级异常 / CANCELED 人工取消',
+    `idempotency_key`    VARCHAR(128)             DEFAULT NULL COMMENT '幂等键（可空）：定时任务用「数据域:窗口」防重，如 INCREMENTAL:SHAREHOLDER_TOTAL:2026-12-24；手工任务为 NULL',
+    `params_json`        JSON                     DEFAULT NULL COMMENT '任务入参快照：创建时的请求口径（lookbackDays / 指定区间等），重跑与审计按此还原，不受后续配置变化影响',
+    `data_start_date`    DATE                     DEFAULT NULL COMMENT '业务数据窗口起（含）；FULL 可为空，RANGE 为指定起日，INCREMENTAL 为窗口起点',
+    `data_end_date`      DATE                     DEFAULT NULL COMMENT '业务数据窗口止（含），也是水位推进的目标值；指标类填最后报告期末，公告类填覆盖到的公告日，快照类填当天',
+    `advance_checkpoint` TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任务 SUCCESS 后是否推进水位线：FULL/INCREMENTAL=1，RANGE（补历史/指定期间）不改水位=0，重跑任务继承原任务',
+    `retry_of_task_id`   BIGINT UNSIGNED          DEFAULT NULL COMMENT '重跑来源任务 id；非 NULL 表示本任务只重跑原任务 FAILED 明细（sync_task_detail_v2 里按原任务拷贝），普通任务为 NULL',
+    `detail_count`       INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '明细总数（缓存值，权威值以明细表 COUNT(*) 为准，收尾时重算）',
+    `success_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '成功明细数（status=SUCCESS，不含 EMPTY）',
+    `empty_count`        INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '空结果明细数（status=EMPTY，正常完成但 0 行）',
+    `failed_count`       INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '失败明细数（status=FAILED，可重跑）',
+    `total_rows`         BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '上游返回行数合计（明细 total_rows 之和）',
+    `saved_rows`         BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '可入库行数合计（明细 saved_rows 之和）',
+    `skipped_rows`       BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '过滤/去重跳过行数合计（明细 skipped_rows 之和）',
+    `attempt_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '任务被领取执行次数（含中断后续跑；重跑另建新任务不计入）',
+    `error_msg`          VARCHAR(500)             DEFAULT NULL COMMENT '任务级失败原因（展开明细失败 / 执行崩溃等），截断 500 字',
+    `started_at`         DATETIME                 DEFAULT NULL COMMENT '最近一次开始执行时间',
+    `finished_at`        DATETIME                 DEFAULT NULL COMMENT '最近一次进入终态的时间；未结束为 NULL',
+    `created_at`         DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`         DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_task_no` (`task_no`),
+    UNIQUE KEY `uk_idempotency_key` (`idempotency_key`),
+    KEY `idx_retry_of` (`retry_of_task_id`),
+    KEY `idx_status_created` (`status`, `created_at`),
+    KEY `idx_type_status_created` (`task_type`, `status`, `created_at`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='同步任务主表：一次同步=一个任务';
+
+
+-- 任务明细表：一个上游调用 = 一行，是执行与重跑的最小单元。
+-- 唯一键 (task_id, biz_key) 保证同一任务内同一单元只有一行：重跑是新建任务后另行插入，
+-- 同一任务内重试只会更新同一行，不会攒重复明细。
+-- biz_key 由业务域自己拼（调用前就能确定）：ALL / PERIOD:20250930 / TS:600519.SH / ANN:20261224 / IMP:20261224；
+-- 结构化列 ts_code / biz_date 只用于排查（按股票看失败记录、按日期看覆盖），执行时一律读 params_json。
+CREATE TABLE IF NOT EXISTS `sync_task_detail_v2`
+(
+    `id`            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `task_id`       BIGINT UNSIGNED NOT NULL COMMENT '所属任务 id（sync_task_v2.id，逻辑关联，不建物理外键）',
+    `biz_key`       VARCHAR(128)    NOT NULL COMMENT '任务内明细业务键（幂等键）：TS:600519.SH / PERIOD:20250930 / ANN:20261224 / IMP:20261224 / ALL',
+    `ts_code`       VARCHAR(16)              DEFAULT NULL COMMENT '股票维度单元的 TS 代码（如 600519.SH）；按日期/期次展开的明细为 NULL',
+    `biz_date`      DATE                     DEFAULT NULL COMMENT '业务日期：公告类=公告日；指标类=报告期末；行情类=交易日；整表快照/按股票全历史为 NULL',
+    `params_json`   JSON                     DEFAULT NULL COMMENT '本次上游调用的入参快照（如 {"tsCode":"600519.SH"} / {"period":"20250930"} / {"annDate":"20261224"}），重跑原样使用',
+    `status`        VARCHAR(16)     NOT NULL DEFAULT 'PENDING' COMMENT '明细状态：PENDING 待执行 / RUNNING 执行中 / SUCCESS 成功 / EMPTY 上游正常返回 0 行（非交易日/无公告等，不算失败、不重跑） / FAILED 失败（可重跑）',
+    `total_rows`    INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '上游返回行数',
+    `saved_rows`    INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '可入库/已入库行数',
+    `skipped_rows`  INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '过滤/去重跳过行数',
+    `cost_ms`       BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '本明细最近一次执行耗时（毫秒）',
+    `attempt_count` INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '本明细累计执行次数，每次进入 RUNNING 加 1',
+    `error_msg`     VARCHAR(500)             DEFAULT NULL COMMENT '最近一次失败原因，截断 500 字；SUCCESS/EMPTY 时为 NULL',
+    `started_at`    DATETIME                 DEFAULT NULL COMMENT '最近一次开始执行时间',
+    `finished_at`   DATETIME                 DEFAULT NULL COMMENT '最近一次结束时间（进入 SUCCESS/EMPTY/FAILED 时写）',
+    `created_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_task_biz_key` (`task_id`, `biz_key`),
+    KEY `idx_task_status_id` (`task_id`, `status`, `id`),
+    KEY `idx_ts_code_status` (`ts_code`, `status`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='同步任务明细表：一次上游调用=一条最小可重试单元';
+
+
+-- 同步检查点表：每个数据域一行水位线（增量窗口的唯一输入），不是任务游标。
+-- 注意「无行」与「cursor_date IS NULL」都表示从未成功：增量任务没有基线时应拒绝并提示先跑全量，
+-- 不要静默按默认起点扫一年。
+-- 水位只进不退（乱序完成、补历史任务、重跑旧窗口都不能把它拉回去），更新用：
+--   INSERT ... ON DUPLICATE KEY UPDATE
+--     last_success_at = VALUES(last_success_at),
+--     last_task_id    = CASE WHEN VALUES(cursor_date) IS NOT NULL
+--                              AND (cursor_date IS NULL OR VALUES(cursor_date) >= cursor_date)
+--                            THEN VALUES(last_task_id) ELSE last_task_id END,
+--     cursor_date     = CASE WHEN VALUES(cursor_date) IS NULL THEN cursor_date
+--                            WHEN cursor_date IS NULL OR cursor_date < VALUES(cursor_date) THEN VALUES(cursor_date)
+--                            ELSE cursor_date END
+--   注意：MySQL 按赋值从左到右求值，last_task_id 必须写在 cursor_date 前面（否则它看到的已是新值，
+--   乱序旧任务会把 last_task_id 抢走）；last_task_id 只在「覆盖到当前水位或更晚」时更新，
+--   含义是「把水位推到当前值的那个任务」。
+-- 快照类（STOCK_BASIC）没有真正的日期水位：cursor_name='SNAPSHOT'，cursor_date 记快照基准日，
+-- 新鲜度看 last_success_at；它不参与任何增量窗口推算。
+CREATE TABLE IF NOT EXISTS `sync_checkpoint_v2`
+(
+    `id`              BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `data_type`       VARCHAR(32)     NOT NULL COMMENT '数据域，与 sync_task_v2.task_type 同值：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS',
+    `scope_key`       VARCHAR(64)     NOT NULL DEFAULT 'ALL' COMMENT '检查点范围键：全局水位固定 ALL；将来按股票等子范围维护水位时填对应键（如 ts_code）',
+    `cursor_name`     VARCHAR(32)     NOT NULL COMMENT '水位线语义：ANN_DATE 公告日 / END_DATE 报告期末 / TRADE_DATE 交易日 / SNAPSHOT 全量快照基准日',
+    `cursor_date`     DATE                     DEFAULT NULL COMMENT '已成功覆盖到的业务日期（含当天）；NULL=从未成功（无基线）',
+    `last_success_at` DATETIME                 DEFAULT NULL COMMENT '最近一次成功同步完成时间（新鲜度）',
+    `last_task_id`    BIGINT UNSIGNED          DEFAULT NULL COMMENT '把水位推到当前 cursor_date 的任务 id（乱序旧任务不覆盖；快照类为最近成功任务）',
+    `created_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_data_scope` (`data_type`, `scope_key`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='同步检查点（数据水位线）：每个数据域一条，只进不退';
