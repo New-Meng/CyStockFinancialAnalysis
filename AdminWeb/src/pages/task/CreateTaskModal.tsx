@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { App, Col, DatePicker, Form, Input, Modal, Row, Select, Typography } from 'antd'
 import dayjs, { type Dayjs } from 'dayjs'
-import { createSyncTask, type SyncTaskSnapshot } from '../../api/syncTask'
+import { createSyncTask, fetchSyncCheckpoint, type SyncTaskSnapshot } from '../../api/syncTask'
 import { SYNC_TASK_TYPE_OPTIONS, taskTypeNeedsDateRange } from '../../constants/syncTask'
 
 /** 与后端的默认时间窗口保持一致：不传开始日期默认 2015-01-01，结束日期默认今天 */
@@ -31,6 +31,8 @@ function disableFuture(current: Dayjs): boolean {
  *
  * 任务名称、任务类型必填；仅「每日指标」「关键指标」展示开始 / 结束日期，
  * 其余类型不传时间参数（后端对多余的时间参数会直接返回 400）。
+ * 切换任务类型时调用水位接口，把最近一次水位日回填到开始日期（无水位用默认 2015-01-01），
+ * 结束日期保持默认当天；用户仍可手动修改，指定区间即覆盖该区间数据。
  */
 export default function CreateTaskModal({ open, onCreated, onCancel }: CreateTaskModalProps) {
   const { message } = App.useApp()
@@ -46,6 +48,28 @@ export default function CreateTaskModal({ open, onCreated, onCancel }: CreateTas
     form.resetFields()
     form.setFieldsValue({ startDate: DEFAULT_START_DATE, endDate: dayjs() })
   }, [open, form])
+
+  // 任务类型切换时查询最近水位并回填开始日期（结束日期保持默认当天）；
+  // cleanup 里标记 stale，丢弃快速切换类型时迟到的旧响应
+  useEffect(() => {
+    if (!open || !showDateRange || !taskType) return
+    let stale = false
+    fetchSyncCheckpoint(taskType)
+      .then((checkpoint) => {
+        if (stale) return
+        // 水位日当天回填（重叠一天，补回当天盘中未发布被记空的数据）；无水位时退回默认开始日期
+        form.setFieldValue('startDate', checkpoint.cursorDate ? dayjs(checkpoint.cursorDate) : DEFAULT_START_DATE)
+        form.validateFields(['endDate']).catch(() => {})
+      })
+      .catch(() => {
+        if (stale) return
+        form.setFieldValue('startDate', DEFAULT_START_DATE)
+        form.validateFields(['endDate']).catch(() => {})
+      })
+    return () => {
+      stale = true
+    }
+  }, [open, taskType, showDateRange, form])
 
   const handleFinish = async (values: CreateTaskFormValues) => {
     setSubmitting(true)

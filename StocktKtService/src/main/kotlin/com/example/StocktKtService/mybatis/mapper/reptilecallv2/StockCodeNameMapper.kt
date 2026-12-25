@@ -51,4 +51,47 @@ interface StockCodeNameMapper {
      * 传 17 列会让 5 千多行的结果集多出几倍的内存占用。
      */
     fun selectAllTsCodes(): List<String>
+
+    /**
+     * 按条件统计股票条数（与 [selectPage] 共用 XML 里的 StockBasicFilter 片段，保证总数与列表同口径）。
+     *
+     * @param symbol     代码（不带后缀，精确匹配 symbol）；与 tsCode 二选一，由调用方按入参含不含 '.' 决定
+     * @param tsCode     TS 代码（带后缀，精确匹配 ts_code）
+     * @param name       股票名称（模糊）
+     * @param area       地区（模糊）
+     * @param industry   行业（模糊）
+     * @param actEntType 实控人企业性质（模糊，列 act_ent_type）
+     */
+    fun countByFilter(
+        @Param("symbol") symbol: String?,
+        @Param("tsCode") tsCode: String?,
+        @Param("name") name: String?,
+        @Param("area") area: String?,
+        @Param("industry") industry: String?,
+        @Param("actEntType") actEntType: String?
+    ): Long
+
+    /**
+     * 按条件分页查询股票基础信息，按 ts_code 升序（分页顺序稳定）。
+     * 条件语义与 [countByFilter] 完全一致；offset 为 LIMIT 偏移量（已由 PageQuery 校验不溢出）。
+     */
+    fun selectPage(
+        @Param("symbol") symbol: String?,
+        @Param("tsCode") tsCode: String?,
+        @Param("name") name: String?,
+        @Param("area") area: String?,
+        @Param("industry") industry: String?,
+        @Param("actEntType") actEntType: String?,
+        @Param("offset") offset: Int,
+        @Param("limit") limit: Int
+    ): List<StockCodeNameEntity>
+
+    /**
+     * 按 ts_code 或 symbol 精确查单只股票（图表接口按股票代码定位用，两个入参二选一，调用方已归一化）。
+     * 查不到返回 null，由调用方翻译成 400「未找到股票」。
+     */
+    fun selectByTsCodeOrSymbol(
+        @Param("tsCode") tsCode: String?,
+        @Param("symbol") symbol: String?
+    ): StockCodeNameEntity?
 }

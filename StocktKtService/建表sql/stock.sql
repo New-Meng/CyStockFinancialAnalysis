@@ -669,12 +669,13 @@ DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;
 --    EMPTY = 上游正常返回 0 行（非交易日、无公告、报告期未披露），不算失败、不参与重跑；
 --    单列出来是为了不让非交易日天天刷出 FAILED，也不让它冒充「有数据的成功」。
 -- 4. 只有任务整体 SUCCESS 才推进水位线；PARTIAL_SUCCESS / FAILED / CANCELED 一律不推进，
---    否则失败的窗口会被下一轮增量当成「已同步」永久跳过。重跑任务继承原任务的 data_end_date，
---    重跑全部成功后由重跑任务推进原窗口的水位。
+--    否则失败的窗口会被下一轮增量当成「已同步」永久跳过。重跑沿用原任务的 data_end_date，
+--    重跑全部成功后由同一任务推进原窗口的水位。
 -- 5. 两种恢复动作不要混：
 --    续跑（resume）：进程中断导致明细停在 RUNNING → 同一任务把 RUNNING 明细重置为 PENDING 继续，任务号不变；
---    重跑（retry）：已结束但有 FAILED 明细 → 新建任务（retry_of_task_id 指向原任务，只拷贝 FAILED 明细），
---                  新任务号，原任务记录保持不动作为审计。
+--    重跑（retry）：已结束但有 FAILED 明细 → 同一任务把 FAILED 明细重置为 PENDING、状态打回 PENDING，
+--                  已 SUCCESS / EMPTY 的明细不动；不新建任务，同一 task_no 重跑成功后直接变 SUCCESS。
+--                  代价是首跑失败原因被覆盖，只保留 attempt_count 能看出重试次数。
 -- 6. 明细执行不加事务包 HTTP（延续项目约定：20s 读超时不能占连接）；
 --    任务收尾（重算计数 + 总状态 + 推进水位线）是纯本地写，放同一个事务。
 -- 7. 表间不建物理外键，只靠 task_id / task_no 逻辑关联（与项目其它表一致）。
@@ -716,8 +717,8 @@ CREATE TABLE IF NOT EXISTS `sync_task_v2`
     `params_json`        JSON                     DEFAULT NULL COMMENT '任务入参快照：创建时的请求口径（lookbackDays / 指定区间等），重跑与审计按此还原，不受后续配置变化影响',
     `data_start_date`    DATE                     DEFAULT NULL COMMENT '业务数据窗口起（含）；FULL 可为空，RANGE 为指定起日，INCREMENTAL 为窗口起点',
     `data_end_date`      DATE                     DEFAULT NULL COMMENT '业务数据窗口止（含），也是水位推进的目标值；指标类填最后报告期末，公告类填覆盖到的公告日，快照类填当天',
-    `advance_checkpoint` TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任务 SUCCESS 后是否推进水位线：FULL/INCREMENTAL=1，RANGE（补历史/指定期间）不改水位=0，重跑任务继承原任务',
-    `retry_of_task_id`   BIGINT UNSIGNED          DEFAULT NULL COMMENT '重跑来源任务 id；非 NULL 表示本任务只重跑原任务 FAILED 明细（sync_task_detail_v2 里按原任务拷贝），普通任务为 NULL',
+    `advance_checkpoint` TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任务 SUCCESS 后是否推进水位线：FULL/INCREMENTAL=1，RANGE（补历史/指定期间）不改水位=0',
+    `retry_of_task_id`   BIGINT UNSIGNED          DEFAULT NULL COMMENT '历史字段（旧版新建重跑任务模式用）：现在 retry 在原任务上就地重置，新任务恒为 NULL',
     `detail_count`       INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '明细总数（缓存值，权威值以明细表 COUNT(*) 为准，收尾时重算）',
     `success_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '成功明细数（status=SUCCESS，不含 EMPTY）',
     `empty_count`        INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '空结果明细数（status=EMPTY，正常完成但 0 行）',
@@ -725,7 +726,7 @@ CREATE TABLE IF NOT EXISTS `sync_task_v2`
     `total_rows`         BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '上游返回行数合计（明细 total_rows 之和）',
     `saved_rows`         BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '可入库行数合计（明细 saved_rows 之和）',
     `skipped_rows`       BIGINT UNSIGNED NOT NULL DEFAULT 0 COMMENT '过滤/去重跳过行数合计（明细 skipped_rows 之和）',
-    `attempt_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '任务被领取执行次数（含中断后续跑；重跑另建新任务不计入）',
+    `attempt_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '任务被领取执行次数（含续跑与就地重跑，每次 start 进入 RUNNING 加 1）',
     `error_msg`          VARCHAR(500)             DEFAULT NULL COMMENT '任务级失败原因（展开明细失败 / 执行崩溃等），截断 500 字',
     `started_at`         DATETIME                 DEFAULT NULL COMMENT '最近一次开始执行时间',
     `finished_at`        DATETIME                 DEFAULT NULL COMMENT '最近一次进入终态的时间；未结束为 NULL',
@@ -742,7 +743,7 @@ CREATE TABLE IF NOT EXISTS `sync_task_v2`
 
 
 -- 任务明细表：一个上游调用 = 一行，是执行与重跑的最小单元。
--- 唯一键 (task_id, biz_key) 保证同一任务内同一单元只有一行：重跑是新建任务后另行插入，
+-- 唯一键 (task_id, biz_key) 保证同一任务内同一单元只有一行：重跑是在原任务上把 FAILED 明细重置为 PENDING，
 -- 同一任务内重试只会更新同一行，不会攒重复明细。
 -- biz_key 由业务域自己拼（调用前就能确定）：ALL / PERIOD:20250930 / TS:600519.SH / ANN:20261224 / IMP:20261224；
 -- 结构化列 ts_code / biz_date 只用于排查（按股票看失败记录、按日期看覆盖），执行时一律读 params_json。

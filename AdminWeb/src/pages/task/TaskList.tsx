@@ -22,6 +22,7 @@ import {
   SYNC_TASK_TYPE_OPTIONS,
 } from '../../constants/syncTask'
 import CreateTaskModal from './CreateTaskModal'
+import FailedDetailsModal from './FailedDetailsModal'
 
 /** 默认每页条数（后端默认值同为 20，范围 1~100） */
 const DEFAULT_PAGE_SIZE = 20
@@ -76,13 +77,13 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '任务号',
     dataIndex: 'taskNo',
-    width: 168,
+    width: 164,
     render: (value: string) => <span className="task-no">{value}</span>,
   },
   {
     title: '任务名称',
     dataIndex: 'taskName',
-    width: 148,
+    width: 110,
     ellipsis: { showTitle: false },
     render: (value: string) => (
       <Tooltip title={value} placement="topLeft">
@@ -93,7 +94,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '任务类型',
     dataIndex: 'taskTypeLabel',
-    width: 96,
+    width: 88,
     render: (value: string, record) => {
       const meta = SYNC_TASK_TYPE_META[record.taskType as SyncTaskType]
       return <Tag color={meta?.color ?? 'purple'}>{value || meta?.label || record.taskType}</Tag>
@@ -102,7 +103,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '状态',
     dataIndex: 'status',
-    width: 82,
+    width: 76,
     render: (value: string, record) => {
       const meta = SYNC_TASK_STATUS_META[value as SyncTaskStatus]
       const pausePending = value === 'RUNNING' && record.pausePending
@@ -118,7 +119,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '明细进度',
     key: 'progress',
-    width: 172,
+    width: 212,
     render: (_, record) => {
       const total = record.detailCount ?? 0
       const done = (record.successCount ?? 0) + (record.emptyCount ?? 0) + (record.failedCount ?? 0)
@@ -161,7 +162,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '数据窗口',
     key: 'dataWindow',
-    width: 166,
+    width: 150,
     render: (_, record) => {
       const { dataStartDate, dataEndDate } = record
       if (!dataStartDate && !dataEndDate) return '-'
@@ -175,7 +176,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '创建时间',
     dataIndex: 'createdAt',
-    width: 152,
+    width: 136,
     render: (value?: string | null) => <span className="task-time">{value ?? '-'}</span>,
   },
 ]
@@ -192,6 +193,8 @@ export default function TaskList() {
   const [actionLoading, setActionLoading] = useState<{ id: number; type: TaskActionType } | null>(
     null,
   )
+  // 查看失败明细的任务；非空即打开弹窗
+  const [failedTask, setFailedTask] = useState<SyncTaskSnapshot | null>(null)
   // 最近一次查询条件：翻页 / 改每页条数时复用，不丢筛选
   const lastValuesRef = useRef<SearchValues>({})
   // 请求序号：后发出的请求覆盖先发出的，避免慢响应把新结果冲掉
@@ -245,6 +248,12 @@ export default function TaskList() {
     void loadTasks(lastValuesRef.current, 1, pageSize)
   }
 
+  // 重试成功会生成新的重跑任务（排在最前），回到第一页刷新列表
+  const handleRetried = () => {
+    setFailedTask(null)
+    void loadTasks(lastValuesRef.current, 1, pageSize)
+  }
+
   // 开始 / 暂停任务：调用接口后提示并刷新当前页
   const runAction = useCallback(
     async (type: TaskActionType, task: SyncTaskSnapshot) => {
@@ -277,10 +286,13 @@ export default function TaskList() {
       {
         title: '操作',
         key: 'action',
-        width: 116,
+        width: 150,
         fixed: 'right',
         render: (_, record) => {
-          if (TERMINAL_STATUSES.includes(record.status)) {
+          const terminal = TERMINAL_STATUSES.includes(record.status)
+          const hasFailed = (record.failedCount ?? 0) > 0
+          // 终态且没有失败明细时无任何操作
+          if (terminal && !hasFailed) {
             return <span className="task-action-empty">-</span>
           }
           const busy = actionLoading?.id === record.id
@@ -288,24 +300,33 @@ export default function TaskList() {
           const pauseEnabled = record.status === 'RUNNING' && !record.pausePending
           return (
             <div className="task-actions">
-              <Button
-                type="link"
-                size="small"
-                disabled={!startEnabled || busy}
-                loading={busy && actionLoading?.type === 'start'}
-                onClick={() => void runAction('start', record)}
-              >
-                开始
-              </Button>
-              <Button
-                type="link"
-                size="small"
-                disabled={!pauseEnabled || busy}
-                loading={busy && actionLoading?.type === 'pause'}
-                onClick={() => void runAction('pause', record)}
-              >
-                {record.pausePending ? '暂停中' : '暂停'}
-              </Button>
+              {!terminal ? (
+                <>
+                  <Button
+                    type="link"
+                    size="small"
+                    disabled={!startEnabled || busy}
+                    loading={busy && actionLoading?.type === 'start'}
+                    onClick={() => void runAction('start', record)}
+                  >
+                    开始
+                  </Button>
+                  <Button
+                    type="link"
+                    size="small"
+                    disabled={!pauseEnabled || busy}
+                    loading={busy && actionLoading?.type === 'pause'}
+                    onClick={() => void runAction('pause', record)}
+                  >
+                    {record.pausePending ? '暂停中' : '暂停'}
+                  </Button>
+                </>
+              ) : null}
+              {hasFailed ? (
+                <Button type="link" size="small" onClick={() => setFailedTask(record)}>
+                  查看失败项
+                </Button>
+              ) : null}
             </div>
           )
         },
@@ -348,7 +369,7 @@ export default function TaskList() {
             showTotal: (count) => `共 ${count} 条`,
             onChange: handlePageChange,
           }}
-          scroll={{ x: 1100 }}
+          scroll={{ x: 1086 }}
           locale={{
             emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无任务" />,
           }}
@@ -359,6 +380,13 @@ export default function TaskList() {
         open={createOpen}
         onCreated={handleCreated}
         onCancel={() => setCreateOpen(false)}
+      />
+
+      <FailedDetailsModal
+        open={failedTask !== null}
+        task={failedTask}
+        onCancel={() => setFailedTask(null)}
+        onRetried={handleRetried}
       />
     </div>
   )

@@ -1,7 +1,7 @@
 import { createBrowserRouter, Navigate, type RouteObject } from 'react-router-dom'
 import BasicLayout from '../layouts/BasicLayout'
 import { buildMenuItems, getMenuStateByPath } from './menu'
-import { appRoutes } from './routes'
+import { appRoutes, resolvePageRoute } from './routes'
 import type { AppRouteConfig } from './types'
 
 /** 将自定义路由配置转换为 React Router 的 RouteObject */
@@ -29,9 +29,10 @@ function toRouteObjects(configs: AppRouteConfig[]): RouteObject[] {
 /** 左侧菜单数据（由路由配置自动生成） */
 export const menuItems = buildMenuItems(appRoutes)
 
-/** 根据当前地址获取菜单选中/展开状态 */
+/** 根据当前地址获取菜单选中/展开状态（隐藏页面按其 activeMenu 高亮） */
 export function getMenuState(pathname: string) {
-  return getMenuStateByPath(pathname, menuItems)
+  const page = resolvePageRoute(pathname)
+  return getMenuStateByPath(page?.activeMenu ?? pathname, menuItems)
 }
 
 export const router = createBrowserRouter([

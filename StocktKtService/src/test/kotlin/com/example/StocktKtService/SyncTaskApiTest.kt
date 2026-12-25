@@ -2,15 +2,15 @@ package com.example.StocktKtService
 
 import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.model.reptilecall.SyncResult
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskDetailStatus
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskSnapshot
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskStatus
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskDetailStatus
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskSnapshot
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskStatus
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockIndicatorSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockPriceSyncService
-import com.example.StocktKtService.service.reptilecallv2.SyncTaskService
+import com.example.StocktKtService.service.reptilecallv2.task.SyncTaskService
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.junit.jupiter.api.AfterEach
@@ -32,7 +32,9 @@ import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get
 import org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post
 import org.springframework.test.web.servlet.result.MockMvcResultMatchers.status
 import java.nio.charset.StandardCharsets
+import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -41,14 +43,22 @@ import java.util.concurrent.TimeUnit
  *
  * 覆盖：
  *  - 创建校验与明细展开（工作日 / 季度末 / 按股票）
+ *  - 水位查询：按任务类型返回最近水位（供前端回填开始日期做增量更新）
  *  - 成功执行：状态流转 + 计数 + 水位推进
- *  - 失败执行：失败明细记录 → retry 新建重跑任务（只拷失败明细）→ 重跑成功推进水位
+ *  - 失败执行：失败明细记录 → retry 在原任务上就地重置失败明细 → 重新 start 成功并推进水位
  *  - 暂停 / 续跑：当前明细跑完即停，未执行明细保留，再次 start 继续
  *  - 空结果 EMPTY 不算失败
  *
  * 测试隔离：任务名统一 IT- 前缀，@AfterEach 删除对应任务/明细并恢复 checkpoint 表原状。
  */
-@SpringBootTest(properties = ["stock.sync.task.interval-seconds=0"])
+@SpringBootTest(
+    properties = [
+        "stock.sync.task.interval-seconds=0",
+        // 这个类验证的是串行语义（暂停点在两条明细之间、失败顺序等），固定并发=1 排除干扰；
+        // 并发能力由 SyncTaskConcurrencyApiTest 单独覆盖
+        "stock.sync.task.concurrency=1"
+    ]
+)
 @AutoConfigureMockMvc
 class SyncTaskApiTest {
 
@@ -274,11 +284,11 @@ class SyncTaskApiTest {
     }
 
     // -------------------------------------------------------------------------
-    // 失败 → 失败明细 → 重跑任务 → 成功
+    // 失败 → 失败明细 → 原地重跑 → 成功
     // -------------------------------------------------------------------------
 
     @Test
-    fun `任务失败记录失败明细并按任务号重跑`() {
+    fun `任务失败记录失败明细并原地重跑成功`() {
         Mockito.`when`(stockCodeNameSyncService.syncStockList())
             .thenThrow(BizException.upstreamError("模拟上游超时"))
 
@@ -294,9 +304,10 @@ class SyncTaskApiTest {
         assertEquals(0, failed.pendingCount)
         assertNotNull(failed.finishedAt)
         assertTrue(failed.errorMsg.orEmpty().contains("1 条明细失败"))
-        // 失败任务不推进水位
+        // 失败任务不推进水位（只看本任务有没有写 checkpoint，开发库里已有的历史水位不算）
         val checkpointRows = jdbcTemplate.queryForObject(
-            "SELECT COUNT(*) FROM sync_checkpoint_v2 WHERE data_type = 'STOCK_BASIC'", Int::class.java
+            "SELECT COUNT(*) FROM sync_checkpoint_v2 WHERE data_type = 'STOCK_BASIC' AND last_task_id = ?",
+            Int::class.java, originId
         )
         assertEquals(0, checkpointRows)
 
@@ -328,55 +339,77 @@ class SyncTaskApiTest {
         )
         assertEquals(400, badFailedPage["code"].asInt())
 
-        // 重跑：新任务号、retryOfTaskId 指向原任务、只拷失败明细
+        // 就地重跑：不新建任务，同一 taskNo 打回 PENDING，失败明细重置为 PENDING，上次结束信息清空
         val retryBody = performJson(post("/api/v2/reptile/sync-task/retry").param("taskNo", originNo))
         assertEquals(200, retryBody["code"].asInt())
         val retryData = retryBody["data"]
-        val retryNo = retryData["taskNo"].asText()
+        assertEquals(originNo, retryData["taskNo"].asText())
+        assertEquals(originId, retryData["id"].asLong())
         assertEquals("PENDING", retryData["status"].asText())
-        assertEquals(originId, retryData["retryOfTaskId"].asLong())
         assertEquals(1, retryData["detailCount"].asInt())
-        assertTrue(retryNo != originNo)
-        assertTrue(retryData["taskName"].asText().endsWith("（重跑）"))
-        assertTrue(retryNo.startsWith("STK"))
+        assertEquals(0, retryData["failedCount"].asInt())
+        assertEquals(1, retryData["pendingCount"].asInt())
+        assertNull(retryData["errorMsg"].textValue())
+        assertNull(retryData["finishedAt"].textValue())
 
-        // 重跑任务还没开始，原任务保持不变（审计记录不被改写）
-        val originStillFailed = jdbcTemplate.queryForObject(
-            "SELECT status FROM sync_task_v2 WHERE task_no = ?", String::class.java, originNo
+        // 重置后失败明细清空（FAILED 明细已回到 PENDING），明细的 attempt_count 保留
+        val failedAfterReset = performJson(
+            get("/api/v2/reptile/sync-task/failed-details").param("taskNo", originNo)
         )
-        assertEquals("FAILED", originStillFailed)
+        assertEquals(0, failedAfterReset["data"]["total"].asInt())
+        val detailAfterReset = jdbcTemplate.queryForMap(
+            "SELECT status, attempt_count FROM sync_task_detail_v2 WHERE task_id = ?", originId
+        )
+        assertEquals("PENDING", detailAfterReset["status"])
+        assertEquals(1, (detailAfterReset["attempt_count"] as Number).toInt())
 
-        // 这次上游恢复，重跑成功
+        // 重置后尚未重新开始：任务处于 PENDING，不能重复 retry（也说明不会产生并行的重跑任务）
+        val retryAgain = performJson(post("/api/v2/reptile/sync-task/retry").param("taskNo", originNo))
+        assertEquals(400, retryAgain["code"].asInt())
+        assertTrue(retryAgain["message"].asText().contains("尚未结束"))
+
+        // 这次上游恢复，同一任务重新 start → 成功，attemptCount 累计为 2
         Mockito.reset(stockCodeNameSyncService)
         Mockito.`when`(stockCodeNameSyncService.syncStockList())
             .thenReturn(SyncResult(total = 5500, saved = 5500, skipped = 0, batches = 11, costMs = 900))
-        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", retryNo))
-        val retryDone = awaitStatus(retryNo, SyncTaskStatus.SUCCESS, SyncTaskStatus.PARTIAL_SUCCESS)
+        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", originNo))
+        val retryDone = awaitStatus(originNo, SyncTaskStatus.SUCCESS, SyncTaskStatus.PARTIAL_SUCCESS)
         assertEquals(SyncTaskStatus.SUCCESS.name, retryDone.status)
         assertEquals(1, retryDone.successCount)
+        assertEquals(0, retryDone.failedCount)
+        assertEquals(1, retryDone.detailCount)
         assertEquals(5500L, retryDone.savedRows)
+        assertEquals(2, retryDone.attemptCount)
+        val detailDone = jdbcTemplate.queryForMap(
+            "SELECT status, attempt_count FROM sync_task_detail_v2 WHERE task_id = ?", originId
+        )
+        assertEquals(SyncTaskDetailStatus.SUCCESS.name, detailDone["status"])
+        assertEquals(2, (detailDone["attempt_count"] as Number).toInt())
 
-        // 重跑任务继承原任务窗口推进水位，且 last_task_id 是重跑任务
+        // 原任务重跑成功推进水位，last_task_id 就是该任务
         val lastTaskId = jdbcTemplate.queryForObject(
             "SELECT last_task_id FROM sync_checkpoint_v2 WHERE data_type = 'STOCK_BASIC' AND scope_key = 'ALL'",
             Long::class.java
         )
         assertEquals(retryDone.id, lastTaskId)
 
-        // 列表接口可按类型/状态查到任务（分页出参）
+        // 列表接口里还是同一条任务（没有再多出一条重跑任务行），且状态已恢复成功
         val listBody = performJson(
             get("/api/v2/reptile/sync-task/list").param("taskType", "STOCK_BASIC").param("size", "100")
         )
         assertEquals(200, listBody["code"].asInt())
         val listData = listBody["data"]
-        assertTrue(listData["total"].asLong() >= 2L)
+        assertTrue(listData["total"].asLong() >= 1L)
         assertEquals(1, listData["page"].asInt())
         assertEquals(100, listData["size"].asInt())
         assertEquals((listData["total"].asLong() + 99) / 100, listData["pages"].asLong())
         val taskNos = listData["items"].map { it["taskNo"].asText() }
         assertTrue(taskNos.contains(originNo))
-        assertTrue(taskNos.contains(retryNo))
         assertTrue(listData["items"].size() <= 100)
+        val retryTaskRows = jdbcTemplate.queryForObject(
+            "SELECT COUNT(*) FROM sync_task_v2 WHERE retry_of_task_id = ?", Int::class.java, originId
+        )
+        assertEquals(0, retryTaskRows)
     }
 
     // -------------------------------------------------------------------------
@@ -492,27 +525,27 @@ class SyncTaskApiTest {
         // 只传日期：endTime 覆盖当天全天（B 在 23:30 仍应命中）
         val dayOnly = listPage("2026-11-02", "2026-11-02")
         assertEquals(200, dayOnly["code"].asInt())
-        assertEquals(listOf(taskB), dayOnly["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskB), itTaskNos(dayOnly["data"]["items"]))
 
-        // 只传开始时间
+        // 只传开始时间（开发库里可能已有更晚的任务，只比 IT- 前缀的测试任务）
         val fromDay = listPage("2026-11-03", null)
-        assertEquals(listOf(taskC), fromDay["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskC), itTaskNos(fromDay["data"]["items"]))
 
         // 只传结束时间（日期）→ 覆盖到 11-01 23:59:59
         val toDay = listPage(null, "2026-11-01")
-        assertEquals(listOf(taskA), toDay["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskA), itTaskNos(toDay["data"]["items"]))
 
         // 精确到秒，闭区间：起止都是 23:30:00 应命中 B；提前一秒则排除 B
         val exact = listPage("2026-11-02 23:30:00", "2026-11-02 23:30:00")
-        assertEquals(listOf(taskB), exact["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskB), itTaskNos(exact["data"]["items"]))
         val beforeB = listPage("2026-11-02 00:00:00", "2026-11-02 23:29:59")
         assertTrue(beforeB["data"]["items"].isEmpty)
 
         // 紧凑日期格式 YYYYMMDD 与日期时间格式都支持
         val compact = listPage("20261102", "20261103")
-        assertEquals(listOf(taskC, taskB), compact["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskC, taskB), itTaskNos(compact["data"]["items"]))
         val spaced = listPage("2026-11-01 00:00:00", "2026-11-03 12:00:00")
-        assertEquals(listOf(taskC, taskB, taskA), spaced["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskC, taskB, taskA), itTaskNos(spaced["data"]["items"]))
 
         // 分页：时间范围内共 3 条，size=2 → 第 1 页 C/B，第 2 页 A，第 3 页空
         val page1 = listPage("2026-11-01", "2026-11-03", page = 1, size = 2)
@@ -521,10 +554,10 @@ class SyncTaskApiTest {
         assertEquals(1, page1Data["page"].asInt())
         assertEquals(2, page1Data["size"].asInt())
         assertEquals(2, page1Data["pages"].asInt())
-        assertEquals(listOf(taskC, taskB), page1Data["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskC, taskB), itTaskNos(page1Data["items"]))
         val page2 = listPage("2026-11-01", "2026-11-03", page = 2, size = 2)
         assertEquals(3, page2["data"]["total"].asInt())
-        assertEquals(listOf(taskA), page2["data"]["items"].map { it["taskNo"].asText() })
+        assertEquals(listOf(taskA), itTaskNos(page2["data"]["items"]))
         val page3 = listPage("2026-11-01", "2026-11-03", page = 3, size = 2)
         assertTrue(page3["data"]["items"].isEmpty)
         val defaultPage = listPage(null, null, page = null, size = null)
@@ -549,8 +582,120 @@ class SyncTaskApiTest {
     }
 
     // -------------------------------------------------------------------------
+    // 水位查询：前端切换任务类型时回填开始日期
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `水位查询接口按任务类型返回最近水位`() {
+        // taskType 缺失 / 非法
+        val missing = performJson(get("/api/v2/reptile/sync-task/checkpoint"))
+        assertEquals(400, missing["code"].asInt())
+        assertTrue(missing["message"].asText().contains("taskType"))
+        val unknown = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "FOO"))
+        assertEquals(400, unknown["code"].asInt())
+
+        // 无水位记录：cursorDate 等为 null，supportsIncremental 仍按类型区分
+        jdbcTemplate.update(
+            "DELETE FROM sync_checkpoint_v2 WHERE data_type = 'PRICE_DAILY' AND scope_key = 'ALL'"
+        )
+        val empty = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "PRICE_DAILY"))
+        assertEquals(200, empty["code"].asInt())
+        val emptyData = empty["data"]
+        assertEquals("PRICE_DAILY", emptyData["taskType"].asText())
+        assertEquals("每日指标", emptyData["taskTypeLabel"].asText())
+        assertTrue(emptyData["supportsIncremental"].asBoolean())
+        assertNull(emptyData["cursorName"]?.textValue())
+        assertNull(emptyData["cursorDate"]?.textValue())
+        assertNull(emptyData["lastSuccessAt"]?.textValue())
+        assertNull(emptyData["lastTaskId"]?.textValue())
+
+        // 有水位：返回 yyyy-MM-dd 水位日、cursorName、lastTaskId 与成功时间（taskType 大小写不敏感）
+        val cursor = LocalDate.now().minusDays(7)
+        jdbcTemplate.update(
+            "INSERT INTO sync_checkpoint_v2 (data_type, scope_key, cursor_name, cursor_date, last_success_at, last_task_id) " +
+                "VALUES ('PRICE_DAILY', 'ALL', 'TRADE_DATE', ?, '2026-12-24 19:00:00', 12) " +
+                "ON DUPLICATE KEY UPDATE cursor_name = VALUES(cursor_name), cursor_date = VALUES(cursor_date), " +
+                "last_success_at = VALUES(last_success_at), last_task_id = VALUES(last_task_id)",
+            cursor
+        )
+        val found = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "price_daily"))
+        assertEquals(200, found["code"].asInt())
+        val data = found["data"]
+        assertEquals("PRICE_DAILY", data["taskType"].asText())
+        assertEquals(cursor.toString(), data["cursorDate"].asText())
+        assertEquals("TRADE_DATE", data["cursorName"].asText())
+        assertEquals(12L, data["lastTaskId"].asLong())
+        assertEquals("2026-12-24 19:00:00", data["lastSuccessAt"].asText())
+        assertNotNull(data["updatedAt"]?.textValue())
+
+        // 关键指标水位语义为 END_DATE
+        jdbcTemplate.update(
+            "INSERT INTO sync_checkpoint_v2 (data_type, scope_key, cursor_name, cursor_date, last_success_at, last_task_id) " +
+                "VALUES ('FINANCIAL_INDICATOR', 'ALL', 'END_DATE', '2026-09-30', '2026-10-01 09:00:00', 7) " +
+                "ON DUPLICATE KEY UPDATE cursor_name = VALUES(cursor_name), cursor_date = VALUES(cursor_date), " +
+                "last_success_at = VALUES(last_success_at), last_task_id = VALUES(last_task_id)"
+        )
+        val indicator = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "FINANCIAL_INDICATOR"))
+        assertEquals(200, indicator["code"].asInt())
+        assertEquals("END_DATE", indicator["data"]["cursorName"].asText())
+        assertEquals("2026-09-30", indicator["data"]["cursorDate"].asText())
+
+        // 不支持时间窗口的类型可查询但 supportsIncremental=false
+        val basic = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "STOCK_BASIC"))
+        assertEquals(200, basic["code"].asInt())
+        assertTrue(!basic["data"]["supportsIncremental"].asBoolean())
+
+        // 前端回填后的窗口（水位日 ~ 今天）可直接用于 /create：重叠一天，第一条明细就是水位当天
+        val today = LocalDate.now()
+        val created = create(
+            "IT-水位回填-每日指标", "PRICE_DAILY",
+            cursor.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE),
+            today.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE)
+        )
+        assertEquals(200, created["code"].asInt())
+        val createdData = created["data"]
+        assertEquals("FULL", createdData["syncMode"].asText())
+        assertEquals(cursor.toString(), createdData["dataStartDate"].asText())
+        assertEquals(today.toString(), createdData["dataEndDate"].asText())
+        val taskId = createdData["id"].asLong()
+        val firstBizKey = jdbcTemplate.queryForObject(
+            "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id LIMIT 1", String::class.java, taskId
+        )
+        assertEquals("DATE:" + cursor.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE), firstBizKey)
+    }
+
+    // -------------------------------------------------------------------------
     // helpers
     // -------------------------------------------------------------------------
+
+    /** [start, end] 内周一至周五的天数（与每日指标明细展开口径一致） */
+    private fun workdaysBetween(start: LocalDate, end: LocalDate): Int {
+        var count = 0
+        var day = start
+        while (!day.isAfter(end)) {
+            if (day.dayOfWeek != DayOfWeek.SATURDAY && day.dayOfWeek != DayOfWeek.SUNDAY) count++
+            day = day.plusDays(1)
+        }
+        return count
+    }
+
+    /** [start, end] 内的季度末（03-31 / 06-30 / 09-30 / 12-31） */
+    private fun quarterEndsBetween(start: LocalDate, end: LocalDate): List<LocalDate> {
+        val result = mutableListOf<LocalDate>()
+        var year = start.year
+        while (year <= end.year) {
+            for (month in intArrayOf(3, 6, 9, 12)) {
+                val q = YearMonth.of(year, month).atEndOfMonth()
+                if (!q.isBefore(start) && !q.isAfter(end)) result += q
+            }
+            year++
+        }
+        return result
+    }
+
+    /** 只取 IT- 前缀测试任务的 taskNo（开发库可能已有真实任务，避免断言被干扰） */
+    private fun itTaskNos(items: JsonNode): List<String> =
+        items.filter { it["taskName"].asText().startsWith("IT-") }.map { it["taskNo"].asText() }
 
     private fun listPage(
         start: String?,

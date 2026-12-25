@@ -3,10 +3,10 @@
         "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
 
 <!-- sync_task_detail_v2 的 Mapper SQL；resultMap 显式映射，原因同 SyncTaskMapper.xml -->
-<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskDetailMapper">
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskDetailMapper">
 
     <resultMap id="SyncTaskDetailResultMap"
-               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskDetailEntity">
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncTaskDetailEntity">
         <id property="id" column="id"/>
         <result property="taskId" column="task_id"/>
         <result property="bizKey" column="biz_key"/>
@@ -92,6 +92,24 @@
             finished_at = NULL
         WHERE task_id = #{taskId,jdbcType=BIGINT}
           AND status = 'RUNNING'
+    </update>
+
+    <!--
+      retry 就地重跑：只把 FAILED 明细放回 PENDING，已成功/空结果的明细保持不动。
+      保留 attempt_count（能看到这条累计重试了几次）；清空本次执行的耗时/行数/错误，等重新领取后重写。
+    -->
+    <update id="resetFailedToPending">
+        UPDATE sync_task_detail_v2
+        SET status = 'PENDING',
+            total_rows = 0,
+            saved_rows = 0,
+            skipped_rows = 0,
+            cost_ms = 0,
+            error_msg = NULL,
+            started_at = NULL,
+            finished_at = NULL
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+          AND status = 'FAILED'
     </update>
 
     <!--

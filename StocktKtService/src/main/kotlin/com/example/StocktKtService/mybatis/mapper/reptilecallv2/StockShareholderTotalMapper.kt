@@ -3,6 +3,7 @@ package com.example.StocktKtService.mybatis.mapper.reptilecallv2
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockShareholderTotalEntity
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
+import java.time.LocalDate
 
 /**
  * stock_shareholder_total_v2 表的数据访问接口。
@@ -26,4 +27,14 @@ interface StockShareholderTotalMapper {
 
     /** 表内总条数，仅用于同步日志核对 */
     fun countAll(): Long
+
+    /**
+     * 查询单只股票在 [startDate, endDate] 内的股东户数（按报告期末 end_date 筛区间），按 end_date 升序。
+     * 命中唯一索引 uk_ts_code_end_date 的最左前缀。
+     */
+    fun selectRange(
+        @Param("tsCode") tsCode: String,
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate
+    ): List<StockShareholderTotalEntity>
 }

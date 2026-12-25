@@ -9,7 +9,28 @@
     乱序完成的旧任务会把 last_task_id 抢走；
     ">=" 和 "<" 在 XML 里必须写成 &gt;= 与 &lt;。
 -->
-<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncCheckpointMapper">
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncCheckpointMapper">
+
+    <resultMap id="SyncCheckpointResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncCheckpointEntity">
+        <id column="id" property="id"/>
+        <result column="data_type" property="dataType"/>
+        <result column="scope_key" property="scopeKey"/>
+        <result column="cursor_name" property="cursorName"/>
+        <result column="cursor_date" property="cursorDate"/>
+        <result column="last_success_at" property="lastSuccessAt"/>
+        <result column="last_task_id" property="lastTaskId"/>
+        <result column="created_at" property="createdAt"/>
+        <result column="updated_at" property="updatedAt"/>
+    </resultMap>
+
+    <!-- 水位查询：没有记录时返回 null（MyBatis 单值查询无行即 null） -->
+    <select id="selectOne" resultMap="SyncCheckpointResultMap">
+        SELECT id, data_type, scope_key, cursor_name, cursor_date, last_success_at, last_task_id, created_at, updated_at
+        FROM sync_checkpoint_v2
+        WHERE data_type = #{dataType,jdbcType=VARCHAR}
+          AND scope_key = #{scopeKey,jdbcType=VARCHAR}
+    </select>
 
     <insert id="upsert">
         INSERT INTO sync_checkpoint_v2

@@ -3,6 +3,7 @@ package com.example.StocktKtService.mybatis.mapper.reptilecallv2
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockFinancialIndicatorEntity
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
+import java.time.LocalDate
 
 /**
  * stock_financial_indicator_v2 表的数据访问接口。
@@ -39,4 +40,21 @@ interface StockFinancialIndicatorMapper {
      * COUNT(*) 代价可忽略，比翻批次日志直观。
      */
     fun countAll(): Long
+
+    /**
+     * 图表用：查询单只股票在 [startDate, endDate] 内的关键指标，**只取调用方指定的指标列**。
+     *
+     * 接口按报告期筛选、按 end_date 升序；不返回全部 163 列，避免无意义的大结果集。
+     * columns 必须是 [com.example.StocktKtService.model.reptilecallv2.query.StockIndicatorFields.ALL]
+     * 白名单中的列名（Service 已校验），SQL 里用反引号包列名；调用方不要绕过 Service 直接传用户输入。
+     *
+     * @return 每行一个 Map：key 为 "ann_date"（yyyy-MM-dd 字符串，可为 null）、"end_date"（yyyy-MM-dd 字符串）
+     *         以及 columns 里的每个指标列名（BigDecimal，可为 null）
+     */
+    fun selectIndicatorRows(
+        @Param("tsCode") tsCode: String,
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate,
+        @Param("columns") columns: List<String>
+    ): List<Map<String, Any?>>
 }

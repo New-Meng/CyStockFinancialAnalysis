@@ -80,4 +80,99 @@
         SELECT ts_code FROM stock_code_name_v2 ORDER BY ts_code
     </select>
 
+    <!--
+      查询接口结果映射：项目没开 map-underscore-to-camel-case，列与属性必须显式映射。
+      不映射 id / created_at / updated_at（列表展示用不到，减小结果集）。
+    -->
+    <resultMap id="StockCodeNameResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockCodeNameEntity">
+        <id column="id" property="id"/>
+        <result column="ts_code" property="tsCode"/>
+        <result column="symbol" property="symbol"/>
+        <result column="name" property="name"/>
+        <result column="area" property="area"/>
+        <result column="industry" property="industry"/>
+        <result column="fullname" property="fullname"/>
+        <result column="enname" property="enname"/>
+        <result column="cnspell" property="cnspell"/>
+        <result column="market" property="market"/>
+        <result column="exchange" property="exchange"/>
+        <result column="curr_type" property="currType"/>
+        <result column="list_status" property="listStatus"/>
+        <result column="list_date" property="listDate"/>
+        <result column="delist_date" property="delistDate"/>
+        <result column="is_hs" property="isHs"/>
+        <result column="act_name" property="actName"/>
+        <result column="act_ent_type" property="actEntType"/>
+    </resultMap>
+
+    <!-- 列表/计数共用列：与上面 resultMap 一一对应 -->
+    <sql id="Base_Column_List">
+        id, ts_code, symbol, name, area, industry, fullname, enname, cnspell, market,
+        exchange, curr_type, list_status, list_date, delist_date, is_hs, act_name, act_ent_type
+    </sql>
+
+    <!--
+      查询过滤条件：countByFilter 与 selectPage 共用，保证总数与列表同口径。
+      - symbol / tsCode 精确匹配（调用方按入参是否带后缀二选一传入）；
+      - name / area / industry / actEntType 用包含匹配（LIKE '%值%'）；
+      - 空串视为不过滤（Service 已 trim，这里再兜一层）。
+    -->
+    <sql id="StockBasicFilter">
+        <where>
+            <if test="symbol != null and symbol != ''">
+                AND symbol = #{symbol,jdbcType=VARCHAR}
+            </if>
+            <if test="tsCode != null and tsCode != ''">
+                AND ts_code = #{tsCode,jdbcType=VARCHAR}
+            </if>
+            <if test="name != null and name != ''">
+                AND name LIKE CONCAT('%', #{name,jdbcType=VARCHAR}, '%')
+            </if>
+            <if test="area != null and area != ''">
+                AND area LIKE CONCAT('%', #{area,jdbcType=VARCHAR}, '%')
+            </if>
+            <if test="industry != null and industry != ''">
+                AND industry LIKE CONCAT('%', #{industry,jdbcType=VARCHAR}, '%')
+            </if>
+            <if test="actEntType != null and actEntType != ''">
+                AND act_ent_type LIKE CONCAT('%', #{actEntType,jdbcType=VARCHAR}, '%')
+            </if>
+        </where>
+    </sql>
+
+    <select id="countByFilter" resultType="java.lang.Long">
+        SELECT COUNT(*)
+        FROM stock_code_name_v2
+        <include refid="StockBasicFilter"/>
+    </select>
+
+    <!-- 按 ts_code 升序：分页顺序稳定，翻页不会因数据无序出现重复/漏行 -->
+    <select id="selectPage" resultMap="StockCodeNameResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM stock_code_name_v2
+        <include refid="StockBasicFilter"/>
+        ORDER BY ts_code ASC
+        LIMIT #{offset,jdbcType=INTEGER}, #{limit,jdbcType=INTEGER}
+    </select>
+
+    <!--
+      图表接口按代码定位单只股票：tsCode / symbol 二选一（Service 已按入参含不含 '.' 归一化）。
+      两个条件都为空时不会返回全表 —— where 片段为空会拼出无条件查询，所以调用方保证至少传一个；
+      这里仍加 LIMIT 1 兜底，避免误用拉出几千行。
+    -->
+    <select id="selectByTsCodeOrSymbol" resultMap="StockCodeNameResultMap">
+        SELECT <include refid="Base_Column_List"/>
+        FROM stock_code_name_v2
+        <where>
+            <if test="tsCode != null and tsCode != ''">
+                AND ts_code = #{tsCode,jdbcType=VARCHAR}
+            </if>
+            <if test="symbol != null and symbol != ''">
+                AND symbol = #{symbol,jdbcType=VARCHAR}
+            </if>
+        </where>
+        LIMIT 1
+    </select>
+
 </mapper>

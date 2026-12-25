@@ -42,7 +42,9 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
   let response: Response
   try {
     response = await fetch(`${API_BASE}${path}`, init)
-  } catch {
+  } catch (err) {
+    // 主动取消的请求原样抛出，交由调用方忽略，不当作网络异常提示
+    if (init.signal?.aborted) throw err
     throw new ApiError(-1, '网络异常，请确认后端服务是否已启动')
   }
 
@@ -71,10 +73,11 @@ async function request<T>(path: string, init: RequestInit): Promise<T> {
 }
 
 /** GET 请求 */
-export function httpGet<T>(path: string, params?: object): Promise<T> {
+export function httpGet<T>(path: string, params?: object, signal?: AbortSignal): Promise<T> {
   return request<T>(`${path}${buildQuery(params)}`, {
     method: 'GET',
     headers: { Accept: 'application/json' },
+    signal,
   })
 }
 

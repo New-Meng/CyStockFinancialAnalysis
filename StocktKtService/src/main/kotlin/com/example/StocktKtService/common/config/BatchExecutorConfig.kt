@@ -42,21 +42,32 @@ class BatchExecutorConfig {
      * 全量同步任务（v2）的后台执行线程池。
      *
      * 与 v1 批量同步池分开：两套任务体系互不阻塞（v1 跑 25 分钟时 v2 任务仍能提交）。
-     * 同样 core=max=1、队列 1、AbortPolicy：全局同一时刻只允许一个任务在跑（由 SyncTaskService 的
-     * 占位检查挡住第二个），上游是爬虫服务，并发没有收益。
+     * 池大小 = 任务内并发数 + 1：
+     *   · 1 个线程给 runTask 自己（它负责提交 worker、等全部结束后收尾）；
+     *   · concurrency 个线程给 worker（每条 worker 一个，从共享队列抢单执行）。
+     * 所以 concurrency 改大时池会自动跟着变大，不会出现 worker 排不上队、await 卡死。
+     *
+     * queueCapacity 不能只留 1：ThreadPoolExecutor 的线程数达到 core 后，新提交的任务会**先进队列**，
+     * 队列满了才走拒绝策略。而 runTask 自己就占着 core 线程，连续提交 concurrency 个 worker 时
+     * 队列会被瞬时打满（实测 queueCapacity=1 时第 2 个 worker 直接 RejectedExecutionException）。
+     * 所以队列按 concurrency 放宽，保证并发提交一定放得下。
      */
     @Bean(name = [SYNC_TASK_EXECUTOR])
-    fun syncTaskExecutor(): ThreadPoolTaskExecutor = ThreadPoolTaskExecutor().apply {
-        corePoolSize = 1
-        maxPoolSize = 1
-        queueCapacity = 1
-        setThreadNamePrefix("sync-task-")
-        setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
-        // 停机时让当前那条明细收尾（HTTP 自带 60s 读超时）；真被中断也无害：
-        // 那条明细停在 RUNNING，下次 start 会重置为 PENDING 重新领取。
-        setWaitForTasksToCompleteOnShutdown(true)
-        setAwaitTerminationSeconds(30)
-        initialize()
+    fun syncTaskExecutor(properties: SyncTaskProperties): ThreadPoolTaskExecutor {
+        // 与 SyncTaskProperties.concurrency 对齐；非法值兜底为 1（runTask 里另有严格校验会报错）
+        val workers = properties.concurrency.coerceIn(1, SyncTaskProperties.MAX_CONCURRENCY) + 1
+        return ThreadPoolTaskExecutor().apply {
+            corePoolSize = workers
+            maxPoolSize = workers
+            queueCapacity = workers + 1
+            setThreadNamePrefix("sync-task-")
+            setRejectedExecutionHandler(ThreadPoolExecutor.AbortPolicy())
+            // 停机时让正在跑的明细收尾（HTTP 自带 60s 读超时）；真被中断也无害：
+            // 那条明细停在 RUNNING，下次 start 会重置为 PENDING 重新领取。
+            setWaitForTasksToCompleteOnShutdown(true)
+            setAwaitTerminationSeconds(30)
+            initialize()
+        }
     }
 
     companion object {

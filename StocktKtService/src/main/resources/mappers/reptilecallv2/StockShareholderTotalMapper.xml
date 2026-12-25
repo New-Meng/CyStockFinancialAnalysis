@@ -31,4 +31,24 @@
         SELECT COUNT(*) FROM stock_shareholder_total_v2
     </select>
 
+    <!-- 查询回实体：显式列映射，项目没开驼峰自动映射 -->
+    <resultMap id="ShareholderTotalResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockShareholderTotalEntity">
+        <id column="id" property="id"/>
+        <result column="ts_code" property="tsCode"/>
+        <result column="end_date" property="endDate"/>
+        <result column="ann_date" property="annDate"/>
+        <result column="holder_num" property="holderNum"/>
+    </resultMap>
+
+    <!-- 图表用：单只股票、按报告期末筛区间，按 end_date 升序 -->
+    <select id="selectRange" resultMap="ShareholderTotalResultMap">
+        SELECT id, ts_code, end_date, ann_date, holder_num
+        FROM stock_shareholder_total_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND end_date &gt;= #{startDate,jdbcType=DATE}
+          AND end_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY end_date ASC
+    </select>
+
 </mapper>

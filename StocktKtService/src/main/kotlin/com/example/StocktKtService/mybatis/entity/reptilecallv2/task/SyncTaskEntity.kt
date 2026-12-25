@@ -1,4 +1,4 @@
-package com.example.StocktKtService.mybatis.entity.reptilecallv2
+package com.example.StocktKtService.mybatis.entity.reptilecallv2.task
 
 import java.time.LocalDate
 import java.time.LocalDateTime

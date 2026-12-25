@@ -1,6 +1,6 @@
-package com.example.StocktKtService.mybatis.mapper.reptilecallv2
+package com.example.StocktKtService.mybatis.mapper.reptilecallv2.task
 
-import com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskEntity
+import com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncTaskEntity
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
 import java.time.LocalDateTime
@@ -9,7 +9,7 @@ import java.time.LocalDateTime
  * sync_task_v2 表的 Mapper。
  *
  * 注意：项目没开 map-underscore-to-camel-case，所有查询列都必须靠 XML 的 resultMap 显式映射。
- * SQL 位于 resources/mappers/reptilecallv2/SyncTaskMapper.xml。
+ * SQL 位于 resources/mappers/reptilecallv2/task/SyncTaskMapper.xml。
  */
 @Mapper
 interface SyncTaskMapper {
@@ -61,6 +61,13 @@ interface SyncTaskMapper {
         @Param("finishedAt") finishedAt: LocalDateTime?,
         @Param("errorMsg") errorMsg: String?
     ): Int
+
+    /**
+     * retry 就地重跑：把已结束且有失败明细的任务（PARTIAL_SUCCESS / FAILED）打回 PENDING，
+     * 清掉上次的结束时间与错误（计数由 [recomputeCounters] 重算），由调用方再 start。
+     * 返回 0 表示状态已被别人改掉。
+     */
+    fun resetToPending(@Param("id") id: Long): Int
 
     /**
      * 明细跑完一条后累加任务进度，让 status 接口在长任务执行中也能看到实时计数。

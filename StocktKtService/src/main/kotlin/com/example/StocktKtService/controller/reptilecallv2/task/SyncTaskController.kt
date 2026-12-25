@@ -1,9 +1,10 @@
-package com.example.StocktKtService.controller.reptilecallv2
+package com.example.StocktKtService.controller.reptilecallv2.task
 
 import com.example.StocktKtService.common.model.PageResult
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskFailedDetailPage
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskSnapshot
-import com.example.StocktKtService.service.reptilecallv2.SyncTaskService
+import com.example.StocktKtService.model.reptilecallv2.task.SyncCheckpointSnapshot
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskFailedDetailPage
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskSnapshot
+import com.example.StocktKtService.service.reptilecallv2.task.SyncTaskService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.Parameter
 import io.swagger.v3.oas.annotations.tags.Tag
@@ -23,7 +24,7 @@ import org.springframework.web.bind.annotation.RestController
  * 参数用 query/form 参数（@RequestParam），与项目其它接口一致（不是 JSON body）。
  * bean 名显式写成 syncTaskControllerV2：与 v1 同名类靠包区分，避免 Spring 默认短名冲突。
  */
-@Tag(name = "全量同步任务-v2", description = "全量同步任务：创建任务→开始/暂停→查状态/失败明细→重跑失败明细")
+@Tag(name = "全量同步任务-v2", description = "全量同步任务：创建任务→开始/暂停→查状态/失败明细→原任务就地重跑失败明细")
 @RestController("syncTaskControllerV2")
 @RequestMapping("/api/v2/reptile/sync-task")
 class SyncTaskController(
@@ -60,11 +61,29 @@ class SyncTaskController(
     ): SyncTaskSnapshot = syncTaskService.createTask(taskName, taskType, startDate, endDate)
 
     @Operation(
+        summary = "查询同步水位（v2）",
+        operationId = "getSyncCheckpointV2",
+        description = "按任务类型查询 sync_checkpoint_v2 里最近一次成功同步留下的水位（data_type=taskType、scope_key=ALL）。" +
+            "前端切换任务类型时调用：把 cursorDate（yyyy-MM-dd，水位当天，重叠一天防漏）回填到开始日期，结束日期保持今天，" +
+            "再走 /create 创建任务。仅 PRICE_DAILY / FINANCIAL_INDICATOR 支持按水位增量更新（supportsIncremental=true）；" +
+            "无水位记录时 cursorDate 等字段为 null，前端按全量默认窗口处理"
+    )
+    @GetMapping("/checkpoint")
+    fun checkpoint(
+        @Parameter(
+            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS",
+            example = "PRICE_DAILY"
+        )
+        @RequestParam("taskType", required = false) taskType: String?
+    ): SyncCheckpointSnapshot = syncTaskService.checkpoint(taskType)
+
+    @Operation(
         summary = "开始 / 续跑同步任务（v2）",
         operationId = "startSyncTaskV2",
         description = "把 PENDING / PAUSED（或上次进程遗留的 RUNNING）任务提交后台执行，立即返回 RUNNING 快照。" +
             "同一时刻全局只允许一个任务执行，已有任务在跑（或存在别的遗留 RUNNING 任务）返回 409。" +
-            "已结束（SUCCESS / PARTIAL_SUCCESS / FAILED）的任务不能再 start，失败重跑请用 /retry 创建重跑任务"
+            "已结束（SUCCESS / PARTIAL_SUCCESS / FAILED）的任务不能直接 start，" +
+            "有失败明细请先调 /retry 就地重置失败明细（任务回到 PENDING）再 start"
     )
     @PostMapping("/start")
     fun start(
@@ -101,7 +120,7 @@ class SyncTaskController(
         operationId = "getSyncTaskFailedDetailsV2",
         description = "按明细 id 升序分页返回该任务 status=FAILED 的明细（股票/报告期/交易日等业务键与失败原因），" +
             "用于排查「哪些失败了」；响应含 total（失败总数）、page、size、pages（总页数）、items。" +
-            "page 从 1 开始默认 1，size 默认 20、范围 1~200；重跑通过 /retry 基于这些失败明细新建任务"
+            "page 从 1 开始默认 1，size 默认 20、范围 1~200；重跑用 /retry 就地重置这些失败明细"
     )
     @GetMapping("/failed-details")
     fun failedDetails(
@@ -116,15 +135,16 @@ class SyncTaskController(
     ): SyncTaskFailedDetailPage = syncTaskService.failedDetails(taskNo, page, size)
 
     @Operation(
-        summary = "重跑失败明细（v2，创建重跑任务）",
+        summary = "重跑失败明细（v2，原任务就地重置）",
         operationId = "retrySyncTaskV2",
         description = "仅对已结束（PARTIAL_SUCCESS / FAILED）且存在 FAILED 明细的任务可用：" +
-            "新建一个重跑任务（新任务号、retry_of_task_id 指向原任务），只拷贝原任务的 FAILED 明细，" +
-            "继承原任务的类型、数据窗口与水位推进标志，返回 PENDING 快照（需再调用 /start 开始）"
+            "在原任务上把 FAILED 明细重置为 PENDING、任务状态打回 PENDING，已 SUCCESS / EMPTY 的明细不动；" +
+            "不新建任务，返回同一 taskNo 的 PENDING 快照（需再调用 /start 继续执行）。" +
+            "重跑成功后同一任务直接变 SUCCESS、failed_count 归 0"
     )
     @PostMapping("/retry")
     fun retry(
-        @Parameter(description = "原任务号", example = "HLD20261224190000-7F3A")
+        @Parameter(description = "任务号", example = "HLD20261224190000-7F3A")
         @RequestParam("taskNo", required = false) taskNo: String?
     ): SyncTaskSnapshot = syncTaskService.retry(taskNo)
 

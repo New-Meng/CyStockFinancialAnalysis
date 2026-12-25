@@ -1,5 +1,6 @@
-package com.example.StocktKtService.mybatis.mapper.reptilecallv2
+package com.example.StocktKtService.mybatis.mapper.reptilecallv2.task
 
+import com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncCheckpointEntity
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
 import java.time.LocalDate
@@ -13,6 +14,15 @@ import java.time.LocalDateTime
  */
 @Mapper
 interface SyncCheckpointMapper {
+
+    /**
+     * 查某数据域当前水位记录（含 cursor_name / cursor_date / last_task_id 等）；无记录返回 null。
+     * /checkpoint 接口用它给前端回填增量更新的开始日期。
+     */
+    fun selectOne(
+        @Param("dataType") dataType: String,
+        @Param("scopeKey") scopeKey: String
+    ): SyncCheckpointEntity?
 
     /**
      * 推进（或刷新）一个数据域的水位线。

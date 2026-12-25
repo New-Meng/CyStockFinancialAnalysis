@@ -97,20 +97,23 @@ body {
 }
 
 /* ===== 页面卡片 ===== */
-.task-list-page {
+.task-list-page,
+.stock-list-page {
   display: flex;
   flex-direction: column;
   gap: 16px;
-  min-height: calc(100vh - 96px);
+  /* 顶部横条 56 + 内容上下内边距 40 + 标签栏约 52 */
+  min-height: calc(100vh - 148px);
 }
 
-.task-list-page .page-card {
+.task-list-page .page-card,
+.stock-list-page .page-card {
   flex: 1;
   min-height: 0;
 }
 
 .page-card {
-  min-height: calc(100vh - 96px);
+  min-height: calc(100vh - 148px);
   border: none !important;
   box-shadow: 0 4px 18px rgba(124, 58, 237, 0.06);
 }
@@ -156,7 +159,9 @@ body {
 }
 
 .task-progress__bar .ant-progress {
-  flex: 1;
+  /* 进度条固定宽度，不随右侧计数文案长短变化，保证各行进度条对齐 */
+  flex: none;
+  width: 100px;
   margin: 0;
   line-height: 1;
 }
@@ -175,7 +180,8 @@ body {
   white-space: nowrap;
 }
 
-.task-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th {
+.task-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th,
+.stock-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th {
   background: #faf7ff;
   color: #4c1d95;
   font-weight: 600;
@@ -194,14 +200,419 @@ body {
 .task-actions {
   display: flex;
   align-items: center;
-  gap: 2px;
+  gap: 4px;
   white-space: nowrap;
 }
 
 .task-actions .ant-btn-link {
-  padding-inline: 4px;
+  padding-inline: 0;
+  font-size: 13px;
 }
 
 .task-action-empty {
   color: #c4bfd0;
+}
+
+/* ===== 失败明细弹窗 ===== */
+.failed-details__toolbar {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 16px;
+  margin-bottom: 12px;
+}
+
+.failed-details__summary {
+  min-width: 0;
+}
+
+.failed-details__name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #3b2f55;
+  overflow-wrap: anywhere;
+}
+
+.failed-details__meta {
+  font-size: 12px;
+}
+
+.failed-detail-key {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 12px;
+  color: #4c1d95;
+}
+
+.failed-detail-error {
+  color: #cf1322;
+}
+
+/* ===== 股票列表 ===== */
+.stock-code,
+.stock-ts-code {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 13px;
+  color: #4c1d95;
+  white-space: nowrap;
+}
+
+.stock-ts-code {
+  color: #6d5b9c;
+}
+
+.stock-name {
+  font-weight: 500;
+  color: #3b2f55;
+}
+
+.stock-cnspell {
+  font-size: 12px;
+  color: #8c869c;
+  letter-spacing: 0.3px;
+}
+
+.stock-date {
+  font-size: 13px;
+  color: #5b5470;
+  white-space: nowrap;
+}
+
+.stock-action-btn {
+  padding-inline: 0;
+  font-size: 13px;
+}
+
+/* ===== 股票详情 ===== */
+.stock-detail-page {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100vh - 152px);
+}
+
+.stock-detail-state {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stock-detail-grid {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 372px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas:
+    'info metrics'
+    'blank chart';
+  gap: 16px;
+  min-height: calc(100vh - 152px);
+}
+
+.stock-detail-card {
+  border: none !important;
+  border-radius: 12px;
+  box-shadow: 0 4px 18px rgba(124, 58, 237, 0.06);
+}
+
+.stock-detail-card .ant-card-body {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  padding: 18px 20px;
+}
+
+.stock-info-card {
+  grid-area: info;
+}
+
+.stock-metrics-card {
+  grid-area: metrics;
+}
+
+.stock-blank-card {
+  grid-area: blank;
+}
+
+.stock-chart-card {
+  grid-area: chart;
+  min-height: 360px;
+}
+
+/* 左上：公司基本信息 */
+.stock-info__head {
+  margin-bottom: 12px;
+  padding-bottom: 12px;
+  border-bottom: 1px solid #f3eefb;
+}
+
+.stock-info__title-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.stock-info__name {
+  font-size: 20px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #3b2f55;
+}
+
+.stock-info__code {
+  padding: 2px 8px;
+  border-radius: 6px;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 12px;
+  color: #7c3aed;
+  background: #f5f0ff;
+}
+
+.stock-info__status {
+  margin-inline-end: 0;
+}
+
+.stock-info__sub {
+  margin-top: 6px;
+  overflow: hidden;
+  font-size: 12px;
+  color: #8c869c;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.stock-info__grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px 12px;
+}
+
+.stock-info__item {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.stock-info__item--wide {
+  grid-column: 1 / -1;
+}
+
+.stock-info__label {
+  font-size: 12px;
+  color: #a29bb5;
+}
+
+.stock-info__value {
+  display: block;
+  overflow: hidden;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: #3b2f55;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.stock-info__badge {
+  align-self: flex-start;
+  max-width: 100%;
+  overflow: hidden;
+  padding: 1px 8px;
+  border: 1px solid rgba(168, 85, 247, 0.22);
+  border-radius: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: #7c3aed;
+  background: linear-gradient(90deg, rgba(124, 58, 237, 0.1), rgba(236, 72, 153, 0.1));
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 右上：图表指标选择 */
+.stock-metrics__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 12px;
+}
+
+.stock-metrics__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #4c1d95;
+}
+
+.stock-metrics__hint {
+  font-size: 12px;
+  color: #a29bb5;
+}
+
+.stock-metrics__list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.stock-metrics__tip {
+  margin-top: 12px;
+  font-size: 12px;
+  color: #b3adc2;
+}
+
+.stock-metric-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 12px;
+  border: 1px solid #ece5f8;
+  border-radius: 999px;
+  background: #fff;
+  color: #7b7490;
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  user-select: none;
+  transition: all 0.18s ease;
+}
+
+.stock-metric-chip:hover {
+  border-color: var(--metric-color);
+  color: #3b2f55;
+}
+
+.stock-metric-chip__dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #d9d2ea;
+  transition: all 0.18s ease;
+}
+
+.stock-metric-chip--active {
+  border-color: var(--metric-color);
+  color: #3b2f55;
+  font-weight: 600;
+  background: #faf7ff;
+  background: color-mix(in srgb, var(--metric-color) 10%, #fff);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--metric-color) 18%, transparent);
+}
+
+.stock-metric-chip--active .stock-metric-chip__dot {
+  background: var(--metric-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--metric-color) 18%, transparent);
+}
+
+/* 左下：预留区域 */
+.stock-blank {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 180px;
+  border: 1px dashed #e9e2f7;
+  border-radius: 10px;
+  background: #fcfbff;
+}
+
+.stock-blank__text {
+  font-size: 13px;
+  color: #c4bfd0;
+  letter-spacing: 2px;
+}
+
+/* 右下：ECharts 图表 */
+.stock-chart__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 12px;
+  margin-bottom: 8px;
+}
+
+.stock-chart__title-wrap {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.stock-chart__title {
+  font-size: 15px;
+  font-weight: 600;
+  color: #4c1d95;
+}
+
+.stock-chart__range {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 12px;
+  color: #8c869c;
+}
+
+.stock-chart__meta {
+  font-size: 12px;
+  color: #a29bb5;
+}
+
+.stock-chart__body {
+  position: relative;
+  flex: 1;
+  min-height: 280px;
+}
+
+.stock-chart__body .echart {
+  position: absolute;
+  inset: 0;
+}
+
+.stock-chart__empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stock-chart__empty-desc {
+  font-size: 13px;
+  color: #8c869c;
+}
+
+.stock-chart__empty-sub {
+  margin-top: 4px;
+  font-size: 12px;
+  color: #b3adc2;
+}
+
+@media (max-width: 1200px) {
+  .stock-detail-grid {
+    grid-template-columns: 320px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 960px) {
+  .stock-detail-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto;
+    grid-template-areas:
+      'info'
+      'metrics'
+      'chart'
+      'blank';
+  }
+
+  .stock-chart-card {
+    min-height: 420px;
+  }
+
+  .stock-blank {
+    min-height: 120px;
+  }
 }

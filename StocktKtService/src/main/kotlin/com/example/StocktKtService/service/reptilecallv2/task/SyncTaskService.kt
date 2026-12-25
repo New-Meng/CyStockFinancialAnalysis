@@ -1,4 +1,4 @@
-package com.example.StocktKtService.service.reptilecallv2
+package com.example.StocktKtService.service.reptilecallv2.task
 
 import com.example.StocktKtService.common.model.PageQuery
 import com.example.StocktKtService.common.model.PageResult
@@ -8,19 +8,25 @@ import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.common.exception.ErrorCode
 import com.example.StocktKtService.common.extension.logger
 import com.example.StocktKtService.model.reptilecall.SyncResult
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskDetailStatus
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskFailedDetailItem
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskFailedDetailPage
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskSnapshot
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskStatus
-import com.example.StocktKtService.model.reptilecallv2.SyncTaskType
-import com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskDetailEntity
-import com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskEntity
+import com.example.StocktKtService.model.reptilecallv2.task.SyncCheckpointSnapshot
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskDetailStatus
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskFailedDetailItem
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskFailedDetailPage
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskSnapshot
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskStatus
+import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskType
+import com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncTaskDetailEntity
+import com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncTaskEntity
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockCodeNameMapper
-import com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncCheckpointMapper
-import com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskDetailMapper
-import com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskMapper
+import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncCheckpointMapper
+import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskDetailMapper
+import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskMapper
 import com.example.StocktKtService.service.reptilecall.DbTableProbeService
+import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
+import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
+import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
+import com.example.StocktKtService.service.reptilecallv2.StockIndicatorSyncService
+import com.example.StocktKtService.service.reptilecallv2.StockPriceSyncService
 import com.fasterxml.jackson.core.type.TypeReference
 import com.fasterxml.jackson.databind.ObjectMapper
 import org.springframework.beans.factory.annotation.Qualifier
@@ -34,18 +40,22 @@ import java.time.LocalDateTime
 import java.time.YearMonth
 import java.time.format.DateTimeFormatter
 import java.time.format.DateTimeParseException
+import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.ThreadLocalRandom
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * 全量同步任务 v2 的编排与执行（对应 sync_task_v2 / sync_task_detail_v2 / sync_checkpoint_v2）。
  *
  * 生命周期：
- *   create  校验入参 → 展开明细（一次性批量落库）→ 任务 PENDING
+ *   create  校验入参 → 展开明细（一次性批量落库）→ 任务 PENDING（sync_mode=FULL，全量）
+ *   checkpoint 查某任务类型的最近水位（sync_checkpoint_v2），供前端回填开始日期做增量更新
  *   start   领取任务（PENDING/PAUSED/遗留 RUNNING → RUNNING）→ 提交后台线程池 → 立即返回快照
  *   pause   执行中：置协作式暂停标志，当前明细跑完后停下，任务置 PAUSED、未执行明细保留 PENDING；
  *           非执行中（PENDING / 上次进程遗留的 RUNNING）：直接置 PAUSED
- *   retry   已结束且有 FAILED 明细的任务 → 新建重跑任务（retry_of_task_id 指向原任务），
- *           只拷贝 FAILED 明细，新任务号、PENDING，由调用方再 start
+ *   retry   已结束且有 FAILED 明细的任务 → 原地把 FAILED 明细重置为 PENDING、任务打回 PENDING（不新建任务），
+ *           已成功的明细不动，由调用方再 start 继续；重跑成功后同一 task_no 直接变 SUCCESS
  *
  * 明细状态与任务状态（为什么不把 0 行当失败）：
  *   - 每日指标的非交易日、股东/分红某些股票无历史，上游都正常返回 0 行，记 EMPTY，不算 FAILED、不参与重跑；
@@ -54,8 +64,10 @@ import java.util.concurrent.ThreadLocalRandom
  * 并发与恢复：
  *   - 单实例同一时刻只允许一个任务在跑（activeTaskId + lifecycleLock，等价于旧的 running 标志）；
  *     第二个 start 返回 409，不排队。
- *   - 暂停不杀线程，只置 @Volatile stopRequested；明细之间的等待按 500ms 切片检查，点暂停后最迟
- *     当前这条明细（最长 60s 读超时）跑完即停。
+ *   - 一个任务内部按配置 stock.sync.task.concurrency 起 N 个 worker 并发跑明细（默认 1 = 串行），
+ *     共享队列抢单、claimDetail 条件更新防重；worker 全部结束后才收尾（CountDownLatch）。
+ *   - 暂停不杀线程，只置 @Volatile stopRequested；worker 与等待都按 500ms 切片检查，
+ *     点暂停后最迟当前在跑的那几条（每条最长 60s 读超时）跑完即停。
  *   - 进程被杀：任务停在 RUNNING、当前明细停在 RUNNING。再次 start 该任务时先把 RUNNING 明细重置
  *     为 PENDING 继续，已成功的不会重跑（明细状态就是断点）；attempt_count 会记为本次执行。
  *   - 任务收尾（重算计数 + 写终态 + 成功时推进水位线）用本地事务包住（此时没有 HTTP 调用）；
@@ -66,7 +78,7 @@ import java.util.concurrent.ThreadLocalRandom
  *   - PARTIAL_SUCCESS：有成功/空结果，也有 FAILED（可按任务号查失败明细并 retry）
  *   - FAILED：所有明细都失败（或任务级异常且已无待执行明细）
  *   - 只有 SUCCESS 才推进 checkpoint；PARTIAL_SUCCESS/FAILED/PAUSED 都不推进，
- *     防止失败窗口被下一轮增量当成「已同步」永久跳过；重跑任务继承原任务窗口，成功后由它推进。
+ *     防止失败窗口被下一轮增量当成「已同步」永久跳过；重跑在同一任务上执行，成功后由它推进。
  */
 @Service
 class SyncTaskService(
@@ -141,18 +153,53 @@ class SyncTaskService(
             SyncTaskType.FINANCIAL_INDICATOR -> buildIndicatorPlan(startRaw, endRaw)
             SyncTaskType.SHAREHOLDER_TOTAL, SyncTaskType.SHARE_OUT_BONUS -> buildByStockPlan(type)
         }
+        // 全量任务一律推进水位：窗口全量/指定区间跑完后，数据水位就到 data_end_date
+        return persistTask(name, type, SYNC_MODE_FULL, advanceCheckpoint = 1, plan = plan)
+    }
 
+    /**
+     * 查询某任务类型的最近水位（sync_checkpoint_v2，scope_key=ALL）。
+     *
+     * 前端切换任务类型时调用，把 cursorDate 回填到开始日期，结束日期保持今天，再调用 createTask；
+     * 无记录（或 cursor_date 为空）时 cursorDate 返回 null，由前端按全量默认窗口处理。
+     *
+     * @param taskType STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS
+     */
+    fun checkpoint(taskType: String?): SyncCheckpointSnapshot {
+        ensureTablesReady()
+        val type = SyncTaskType.parse(taskType)
+        val row = checkpointMapper.selectOne(type.name, SCOPE_GLOBAL)
+        return SyncCheckpointSnapshot(
+            taskType = type.name,
+            taskTypeLabel = type.label,
+            supportsIncremental = type.needsDateRange,
+            cursorName = row?.cursorName,
+            cursorDate = row?.cursorDate?.toString(),
+            lastSuccessAt = row?.lastSuccessAt?.format(TIME_FORMAT),
+            lastTaskId = row?.lastTaskId,
+            updatedAt = row?.updatedAt?.format(TIME_FORMAT)
+        )
+    }
+
+    /** 任务主行 + 明细一次性落库（同一事务），返回任务快照 */
+    private fun persistTask(
+        name: String,
+        type: SyncTaskType,
+        syncMode: String,
+        advanceCheckpoint: Int,
+        plan: TaskPlan
+    ): SyncTaskSnapshot {
         val taskNo = newTaskNo(type)
         val task = SyncTaskEntity(
             taskNo = taskNo,
             taskName = name,
             taskType = type.name,
-            syncMode = SYNC_MODE_FULL,
+            syncMode = syncMode,
             status = SyncTaskStatus.PENDING.name,
             paramsJson = plan.paramsJson,
             dataStartDate = plan.dataStartDate,
             dataEndDate = plan.dataEndDate,
-            advanceCheckpoint = 1,
+            advanceCheckpoint = advanceCheckpoint,
             detailCount = plan.details.size
         )
 
@@ -169,8 +216,8 @@ class SyncTaskService(
         val saved = taskMapper.selectById(taskId)
             ?: throw BizException.systemError("创建同步任务后读取失败，请稍后重试")
         log.info(
-            "创建同步任务 taskNo={} name={} type={} 明细数={} 窗口={}~{}",
-            taskNo, name, type.name, saved.detailCount,
+            "创建同步任务 taskNo={} name={} type={} mode={} 明细数={} 窗口={}~{}",
+            taskNo, name, type.name, syncMode, saved.detailCount,
             saved.dataStartDate ?: "-", saved.dataEndDate ?: "-"
         )
         return toSnapshot(saved)
@@ -186,6 +233,8 @@ class SyncTaskService(
         val task = requireTask(taskNo)
         val taskId = task.id ?: throw BizException.systemError("任务缺少主键 id")
         val intervalMs = resolveIntervalMs()
+        // 启动前先校验并发配置，非法直接 500 拒掉，不留 RUNNING 脏状态
+        val concurrency = resolveConcurrency()
 
         val started = synchronized(lifecycleLock) {
             activeTaskId?.let { activeId ->
@@ -215,8 +264,8 @@ class SyncTaskService(
                 SyncTaskStatus.PAUSED.name,
                 SyncTaskStatus.RUNNING.name -> Unit
                 else -> throw BizException.badRequest(
-                    "任务 ${task.taskNo} 当前状态为 ${task.status}，已结束不能再次开始；" +
-                        "如有失败明细请调用 /api/v2/reptile/sync-task/retry?taskNo=${task.taskNo} 创建重跑任务"
+                    "任务 ${task.taskNo} 当前状态为 ${task.status}，已结束不能直接开始；" +
+                        "如有失败明细请先调用 /api/v2/reptile/sync-task/retry?taskNo=${task.taskNo} 重置失败明细"
                 )
             }
 
@@ -226,7 +275,7 @@ class SyncTaskService(
             if (pending <= 0) {
                 throw BizException.badRequest(
                     "任务 ${task.taskNo} 没有待执行的明细，无法开始；" +
-                        "如存在失败明细请调用 /api/v2/reptile/sync-task/retry?taskNo=${task.taskNo}"
+                        "如存在失败明细请先调用 /api/v2/reptile/sync-task/retry?taskNo=${task.taskNo} 重置失败明细"
                 )
             }
 
@@ -247,8 +296,8 @@ class SyncTaskService(
                 ?: throw BizException.systemError("任务已启动但读取状态失败，请稍后通过 status 查询")
         }
         log.info(
-            "同步任务已开始 taskNo={} 待执行明细={} 明细间隔={}ms",
-            started.taskNo, detailMapper.countByTaskIdAndStatus(taskId, SyncTaskDetailStatus.PENDING.name), intervalMs
+            "同步任务已开始 taskNo={} 待执行明细={} 并发={} 明细间隔={}ms",
+            started.taskNo, detailMapper.countByTaskIdAndStatus(taskId, SyncTaskDetailStatus.PENDING.name), concurrency, intervalMs
         )
         return toSnapshot(started)
     }
@@ -323,74 +372,57 @@ class SyncTaskService(
     }
 
     /**
-     * 为失败任务创建重跑任务：新任务号、retry_of_task_id 指向原任务、只拷贝原任务 FAILED 明细（PENDING）。
-     * 返回新任务快照（PENDING），需要再调用 start 开始执行。
+     * 重跑失败明细（原任务就地重置，不新建任务）。
      *
-     * 只允许已结束且存在失败明细的任务（PARTIAL_SUCCESS / FAILED）；运行中/暂停中的任务先续跑完再判断。
+     * 仅允许已结束且存在 FAILED 明细的任务（PARTIAL_SUCCESS / FAILED）：
+     * 把该任务的 FAILED 明细重置为 PENDING、任务状态打回 PENDING、清掉上次结束时间与错误，
+     * 已 SUCCESS / EMPTY 的明细保持不动；返回 PENDING 快照，需要再调用 start 继续执行。
+     * 同一 task_no 重跑成功后状态直接变 SUCCESS、failed_count 归 0，不再有并行的重跑任务行。
      */
     fun retry(taskNo: String?): SyncTaskSnapshot {
         ensureTablesReady()
-        val origin = requireTask(taskNo)
-        val originId = origin.id ?: throw BizException.systemError("任务缺少主键 id")
-        when (origin.status) {
-            SyncTaskStatus.PARTIAL_SUCCESS.name, SyncTaskStatus.FAILED.name -> Unit
-            SyncTaskStatus.SUCCESS.name -> throw BizException.badRequest(
-                "任务 ${origin.taskNo} 已全部成功，没有失败明细，无需重跑"
-            )
-            else -> throw BizException.badRequest(
-                "任务 ${origin.taskNo} 当前状态为 ${origin.status}，尚未结束；请先开始/续跑该任务，结束后再重跑失败明细"
-            )
-        }
-
-        val failedDetails = detailMapper.selectByTaskIdAndStatus(originId, SyncTaskDetailStatus.FAILED.name)
-        if (failedDetails.isEmpty()) {
-            throw BizException.badRequest(
-                "任务 ${origin.taskNo} 没有失败明细（failed_count=${origin.failedCount}），无需重跑"
-            )
-        }
-        val type = SyncTaskType.parse(origin.taskType)
-        val retryNo = newTaskNo(type)
-        val retryName = retryTaskName(origin.taskName)
-        val retryTask = SyncTaskEntity(
-            taskNo = retryNo,
-            taskName = retryName,
-            taskType = origin.taskType,
-            syncMode = origin.syncMode,
-            status = SyncTaskStatus.PENDING.name,
-            paramsJson = origin.paramsJson,
-            dataStartDate = origin.dataStartDate,
-            dataEndDate = origin.dataEndDate,
-            // 继承原任务：重跑仅覆盖失败明细，成功后同样推进原窗口的水位
-            advanceCheckpoint = origin.advanceCheckpoint,
-            retryOfTaskId = originId,
-            detailCount = failedDetails.size
-        )
-
-        val newId = tx.execute {
-            taskMapper.insert(retryTask)
-            val id = retryTask.id ?: throw BizException.systemError("创建重跑任务失败：未返回任务主键")
-            failedDetails.chunked(DETAIL_INSERT_BATCH).forEach { chunk ->
-                detailMapper.insertBatch(chunk.map { d ->
-                    SyncTaskDetailEntity(
-                        taskId = id,
-                        bizKey = d.bizKey,
-                        tsCode = d.tsCode,
-                        bizDate = d.bizDate,
-                        paramsJson = d.paramsJson,
-                        status = SyncTaskDetailStatus.PENDING.name
-                    )
-                })
+        val task = requireTask(taskNo)
+        val taskId = task.id ?: throw BizException.systemError("任务缺少主键 id")
+        return synchronized(lifecycleLock) {
+            if (activeTaskId == taskId) {
+                throw BizException.conflict("任务 ${task.taskNo} 正在执行中，请先暂停或等待结束")
             }
-            id
-        } ?: throw BizException.systemError("创建重跑任务失败，请稍后重试")
+            when (task.status) {
+                SyncTaskStatus.PARTIAL_SUCCESS.name, SyncTaskStatus.FAILED.name -> Unit
+                SyncTaskStatus.SUCCESS.name -> throw BizException.badRequest(
+                    "任务 ${task.taskNo} 已全部成功，没有失败明细，无需重跑"
+                )
+                else -> throw BizException.badRequest(
+                    "任务 ${task.taskNo} 当前状态为 ${task.status}，尚未结束；请先开始/续跑该任务，结束后再重跑失败明细"
+                )
+            }
 
-        val saved = taskMapper.selectById(newId)
-            ?: throw BizException.systemError("创建重跑任务后读取失败，请稍后重试")
-        log.info(
-            "创建重跑任务 retryTaskNo={} retryOf={} 拷贝失败明细={}",
-            retryNo, origin.taskNo, failedDetails.size
-        )
-        return toSnapshot(saved)
+            val failedCount = detailMapper.countByTaskIdAndStatus(taskId, SyncTaskDetailStatus.FAILED.name)
+            if (failedCount <= 0) {
+                throw BizException.badRequest(
+                    "任务 ${task.taskNo} 没有失败明细（failed_count=${task.failedCount}），无需重跑"
+                )
+            }
+
+            // 明细重置 + 任务打回 PENDING + 计数重算必须同一事务：否则会出现「任务是 PENDING 但失败明细还在」的中间态
+            val moved = tx.execute {
+                val n = detailMapper.resetFailedToPending(taskId)
+                if (taskMapper.resetToPending(taskId) == 0) {
+                    throw BizException.conflict("任务 ${task.taskNo} 状态已变化，请刷新状态后重试")
+                }
+                taskMapper.recomputeCounters(taskId)
+                n
+            } ?: 0
+
+            val saved = taskMapper.selectById(taskId)
+                ?: throw BizException.systemError("重置任务状态后读取失败，请稍后重试")
+            log.info(
+                "任务就地重跑：失败明细已重置为 PENDING taskNo={} 重置数={} 待执行数={}",
+                task.taskNo, moved,
+                saved.detailCount - saved.successCount - saved.emptyCount - saved.failedCount
+            )
+            toSnapshot(saved)
+        }
     }
 
     /**
@@ -652,14 +684,18 @@ class SyncTaskService(
     }
 
     // =========================================================================
-    // 后台执行（单线程 executor 中运行）
+    // 后台执行（executor 中运行；runTask 占 1 线程 + concurrency 个 worker）
     // =========================================================================
 
     /**
-     * 后台主循环：逐条领取 PENDING 明细执行 → 收尾。
+     * 后台主循环：提交 concurrency 个 worker 抢单执行 PENDING 明细 → 等全部退出 → 收尾。
      *
-     * 单条明细失败绝不中断整轮：一条失败只把那条记为 FAILED，继续跑下一条；
-     * 失败集合就是之后「哪些失败了」的清单，可按任务号查出来重跑。
+     * 并发模型（[SyncTaskProperties.concurrency]，默认 1 = 原来的串行）：
+     *   - 待办明细分发到共享队列（ConcurrentLinkedQueue），worker 各自 poll 抢占；
+     *   - claimDetail 带 `AND status='PENDING'` 条件更新，同一条只有一个 worker 能领到；
+     *   - 用 CountDownLatch 等全部 worker 退出后才 finalizeRun —— 否则收尾时还有 worker 在跑，
+     *     remaining>0 会把任务误判成 PAUSED；
+     *   - 单条明细失败绝不中断整轮：一条失败只把那条记为 FAILED，继续跑下一条。
      */
     private fun runTask(taskId: Long, intervalMs: Long) {
         val task = try {
@@ -676,93 +712,30 @@ class SyncTaskService(
         }
         try {
             val type = SyncTaskType.parse(task.taskType)
+            val concurrency = resolveConcurrency()
             val pending = detailMapper.selectByTaskIdAndStatus(taskId, SyncTaskDetailStatus.PENDING.name)
             log.info(
-                "同步任务开始执行 taskNo={} name={} type={} 待执行明细={} 间隔={}ms",
-                task.taskNo, task.taskName, task.taskType, pending.size, intervalMs
+                "同步任务开始执行 taskNo={} name={} type={} 待执行明细={} 并发={} 间隔={}ms",
+                task.taskNo, task.taskName, task.taskType, pending.size, concurrency, intervalMs
             )
 
-            var processed = 0
-            for ((index, detail) in pending.withIndex()) {
-                if (stopRequested) break
-                val detailId = detail.id ?: continue
-                if (detailMapper.claimDetail(detailId, nowToSecond()) == 0) {
-                    log.warn(
-                        "同步任务明细领取失败（状态已不是 PENDING），跳过 taskNo={} detailId={} bizKey={}",
-                        task.taskNo, detailId, detail.bizKey
-                    )
-                    continue
-                }
-
-                val startMs = System.currentTimeMillis()
-                try {
-                    val result = executeDetail(type, detail)
-                    val cost = System.currentTimeMillis() - startMs
-                    // 全市场快照返回空列表必然是异常（上游抽风），不能当 EMPTY 成功结束
-                    if (type == SyncTaskType.STOCK_BASIC && result.total == 0) {
-                        throw BizException.upstreamError("上游返回空股票列表，本次没有写入任何数据")
+            val queue = ConcurrentLinkedQueue(pending)
+            val processed = AtomicInteger(0)
+            val workerLatch = CountDownLatch(concurrency)
+            var submitted = 0
+            try {
+                repeat(concurrency) {
+                    executor.execute {
+                        runWorker(type, taskId, task.taskNo, queue, pending.size, intervalMs, processed, workerLatch)
                     }
-                    val detailStatus = if (result.total == 0) {
-                        SyncTaskDetailStatus.EMPTY
-                    } else {
-                        SyncTaskDetailStatus.SUCCESS
-                    }
-                    detailMapper.finishDetail(
-                        id = detailId,
-                        status = detailStatus.name,
-                        totalRows = result.total,
-                        savedRows = result.saved,
-                        skippedRows = result.skipped,
-                        costMs = cost,
-                        errorMsg = null,
-                        finishedAt = nowToSecond()
-                    )
-                    taskMapper.addProgress(
-                        id = taskId,
-                        successDelta = if (detailStatus == SyncTaskDetailStatus.SUCCESS) 1 else 0,
-                        emptyDelta = if (detailStatus == SyncTaskDetailStatus.EMPTY) 1 else 0,
-                        failedDelta = 0,
-                        totalRowsDelta = result.total.toLong(),
-                        savedRowsDelta = result.saved.toLong(),
-                        skippedRowsDelta = result.skipped.toLong()
-                    )
-                } catch (e: Exception) {
-                    val cost = System.currentTimeMillis() - startMs
-                    val msg = truncate(errorMessageOf(e))
-                    runCatching {
-                        detailMapper.finishDetail(
-                            id = detailId,
-                            status = SyncTaskDetailStatus.FAILED.name,
-                            totalRows = 0,
-                            savedRows = 0,
-                            skippedRows = 0,
-                            costMs = cost,
-                            errorMsg = msg,
-                            finishedAt = nowToSecond()
-                        )
-                    }.onFailure { log.error("写失败明细状态出错 taskNo={} detailId={}", task.taskNo, detailId, it) }
-                    runCatching {
-                        taskMapper.addProgress(
-                            id = taskId,
-                            successDelta = 0, emptyDelta = 0, failedDelta = 1,
-                            totalRowsDelta = 0, savedRowsDelta = 0, skippedRowsDelta = 0
-                        )
-                    }
-                    log.warn(
-                        "同步任务明细失败 taskNo={} bizKey={} cost={}ms msg={}",
-                        task.taskNo, detail.bizKey, cost, msg, e
-                    )
+                    submitted++
                 }
-
-                processed++
-                if (processed % PROGRESS_LOG_EVERY == 0) {
-                    log.info("同步任务进展 taskNo={} 已处理 {}/{}", task.taskNo, processed, pending.size)
-                }
-                // 收到暂停：当前明细已落终态，不再取/等下一条
-                if (stopRequested) break
-                if (index < pending.lastIndex && !sleepBetweenDetails(intervalMs)) break
+            } finally {
+                // 提交中途被拒（池满）时补齐计数，保证 await 一定能返回；正常路径提交满，循环 0 次
+                repeat(concurrency - submitted) { workerLatch.countDown() }
             }
-
+            // 必须等所有 worker 结束再收尾
+            workerLatch.await()
             finalizeRun(taskId, task.taskNo)
         } catch (e: Exception) {
             val msg = truncate(errorMessageOf(e))
@@ -771,6 +744,124 @@ class SyncTaskService(
                 .onFailure { log.error("异常后更新任务状态失败 taskNo={}（任务可能停在 RUNNING，可再次 start 续跑）", task.taskNo, it) }
         } finally {
             releaseActive(taskId)
+        }
+    }
+
+    /**
+     * worker：从共享队列抢明细，跑到队列空 / 收到暂停为止。
+     * 自己负责在 finally 里 countDown，异常绝不能把 latch 留成未归零。
+     */
+    private fun runWorker(
+        type: SyncTaskType,
+        taskId: Long,
+        taskNo: String,
+        queue: ConcurrentLinkedQueue<SyncTaskDetailEntity>,
+        total: Int,
+        intervalMs: Long,
+        processed: AtomicInteger,
+        latch: CountDownLatch
+    ) {
+        try {
+            while (!stopRequested) {
+                val detail = queue.poll() ?: break
+                processDetail(type, taskId, taskNo, detail, total, processed)
+                if (stopRequested) break
+                if (queue.isEmpty()) break
+                if (!sleepBetweenDetails(intervalMs)) break
+            }
+        } catch (e: Exception) {
+            log.error("同步任务 worker 异常 taskNo={}", taskNo, e)
+        } finally {
+            latch.countDown()
+        }
+    }
+
+    /**
+     * 处理一条明细：claim → 调上游并落库 → 写终态 + 累加进度。
+     *
+     * 并发安全：claimDetail 条件更新（只有 PENDING→RUNNING 成功的那次才继续）、
+     * finishDetail 按 id 更新、addProgress 是 SQL 自增，多条 worker 同时调不会互相覆盖。
+     */
+    private fun processDetail(
+        type: SyncTaskType,
+        taskId: Long,
+        taskNo: String,
+        detail: SyncTaskDetailEntity,
+        total: Int,
+        processed: AtomicInteger
+    ) {
+        val detailId = detail.id ?: return
+        if (detailMapper.claimDetail(detailId, nowToSecond()) == 0) {
+            log.warn(
+                "同步任务明细领取失败（状态已不是 PENDING），跳过 taskNo={} detailId={} bizKey={}",
+                taskNo, detailId, detail.bizKey
+            )
+            return
+        }
+
+        val startMs = System.currentTimeMillis()
+        try {
+            val result = executeDetail(type, detail)
+            val cost = System.currentTimeMillis() - startMs
+            // 全市场快照返回空列表必然是异常（上游抽风），不能当 EMPTY 成功结束
+            if (type == SyncTaskType.STOCK_BASIC && result.total == 0) {
+                throw BizException.upstreamError("上游返回空股票列表，本次没有写入任何数据")
+            }
+            val detailStatus = if (result.total == 0) {
+                SyncTaskDetailStatus.EMPTY
+            } else {
+                SyncTaskDetailStatus.SUCCESS
+            }
+            detailMapper.finishDetail(
+                id = detailId,
+                status = detailStatus.name,
+                totalRows = result.total,
+                savedRows = result.saved,
+                skippedRows = result.skipped,
+                costMs = cost,
+                errorMsg = null,
+                finishedAt = nowToSecond()
+            )
+            taskMapper.addProgress(
+                id = taskId,
+                successDelta = if (detailStatus == SyncTaskDetailStatus.SUCCESS) 1 else 0,
+                emptyDelta = if (detailStatus == SyncTaskDetailStatus.EMPTY) 1 else 0,
+                failedDelta = 0,
+                totalRowsDelta = result.total.toLong(),
+                savedRowsDelta = result.saved.toLong(),
+                skippedRowsDelta = result.skipped.toLong()
+            )
+        } catch (e: Exception) {
+            val cost = System.currentTimeMillis() - startMs
+            val msg = truncate(errorMessageOf(e))
+            runCatching {
+                detailMapper.finishDetail(
+                    id = detailId,
+                    status = SyncTaskDetailStatus.FAILED.name,
+                    totalRows = 0,
+                    savedRows = 0,
+                    skippedRows = 0,
+                    costMs = cost,
+                    errorMsg = msg,
+                    finishedAt = nowToSecond()
+                )
+            }.onFailure { log.error("写失败明细状态出错 taskNo={} detailId={}", taskNo, detailId, it) }
+            runCatching {
+                taskMapper.addProgress(
+                    id = taskId,
+                    successDelta = 0, emptyDelta = 0, failedDelta = 1,
+                    totalRowsDelta = 0, savedRowsDelta = 0, skippedRowsDelta = 0
+                )
+            }
+            log.warn(
+                "同步任务明细失败 taskNo={} bizKey={} cost={}ms msg={}",
+                taskNo, detail.bizKey, cost, msg, e
+            )
+        }
+
+        val done = processed.incrementAndGet()
+        if (done % PROGRESS_LOG_EVERY == 0) {
+            log.info("同步任务进展 taskNo={} 已处理 {}/{}", taskNo, done, total)
         }
     }
 
@@ -839,7 +930,7 @@ class SyncTaskService(
                         null
                     } else {
                         "有 ${latest.failedCount} 条明细失败（任务号 ${latest.taskNo}），" +
-                            "可查询失败明细并调用 retry 创建重跑任务"
+                            "可查询失败明细并调用 retry 重置失败明细后重新开始"
                     }
                     taskMapper.markFinished(taskId, finalStatus.name, nowToSecond(), errorMsg)
                     if (finalStatus == SyncTaskStatus.SUCCESS) {
@@ -979,6 +1070,17 @@ class SyncTaskService(
         return seconds * 1000L
     }
 
+    /** 读取并校验任务内明细并发数（1..MAX_CONCURRENCY）；非法配置直接报错，不静默降级 */
+    private fun resolveConcurrency(): Int {
+        val value = properties.concurrency
+        if (value < 1 || value > SyncTaskProperties.MAX_CONCURRENCY) {
+            throw BizException.systemError(
+                "配置 stock.sync.task.concurrency 必须在 1~${SyncTaskProperties.MAX_CONCURRENCY} 之间（当前=$value）"
+            )
+        }
+        return value
+    }
+
     private fun newTaskNo(type: SyncTaskType): String {
         val prefix = when (type) {
             SyncTaskType.STOCK_BASIC -> "STK"
@@ -994,12 +1096,6 @@ class SyncTaskService(
             if (taskMapper.selectByTaskNo(candidate) == null) return candidate
         }
         throw BizException.systemError("生成任务号失败，请稍后重试")
-    }
-
-    private fun retryTaskName(originName: String): String {
-        val suffix = "（重跑）"
-        val maxBase = TASK_NAME_MAX - suffix.length
-        return if (originName.length > maxBase) originName.take(maxBase) + suffix else originName + suffix
     }
 
     private fun parseParams(paramsJson: String?): Map<String, Any?> {

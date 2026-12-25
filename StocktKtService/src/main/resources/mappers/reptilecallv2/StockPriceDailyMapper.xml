@@ -72,4 +72,46 @@
         circ_mv = VALUES(circ_mv)
     </insert>
 
+    <!--
+      查询回实体：项目没开 map-underscore-to-camel-case，列与属性必须逐一显式映射；
+      `close` 列在实体里叫 closePrice。不映射 created_at / updated_at（图表用不到）。
+    -->
+    <resultMap id="PriceDailyResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockPriceDailyEntity">
+        <id column="id" property="id"/>
+        <result column="ts_code" property="tsCode"/>
+        <result column="trade_date" property="tradeDate"/>
+        <result column="close" property="closePrice"/>
+        <result column="turnover_rate" property="turnoverRate"/>
+        <result column="turnover_rate_f" property="turnoverRateF"/>
+        <result column="volume_ratio" property="volumeRatio"/>
+        <result column="pe" property="pe"/>
+        <result column="pe_ttm" property="peTtm"/>
+        <result column="pb" property="pb"/>
+        <result column="ps" property="ps"/>
+        <result column="ps_ttm" property="psTtm"/>
+        <result column="dv_ratio" property="dvRatio"/>
+        <result column="dv_ttm" property="dvTtm"/>
+        <result column="total_share" property="totalShare"/>
+        <result column="float_share" property="floatShare"/>
+        <result column="free_share" property="freeShare"/>
+        <result column="total_mv" property="totalMv"/>
+        <result column="circ_mv" property="circMv"/>
+    </resultMap>
+
+    <!--
+      图表基准序列：单只股票、交易日区间，按 trade_date 升序（Service 的对齐逻辑依赖有序）。
+      命中唯一索引 uk_ts_code_trade_date 的最左前缀 ts_code + trade_date 范围。
+    -->
+    <select id="selectRange" resultMap="PriceDailyResultMap">
+        SELECT id, ts_code, trade_date, `close`, turnover_rate, turnover_rate_f, volume_ratio,
+               pe, pe_ttm, pb, ps, ps_ttm, dv_ratio, dv_ttm,
+               total_share, float_share, free_share, total_mv, circ_mv
+        FROM stock_price_daily_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND trade_date &gt;= #{startDate,jdbcType=DATE}
+          AND trade_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY trade_date ASC
+    </select>
+
 </mapper>

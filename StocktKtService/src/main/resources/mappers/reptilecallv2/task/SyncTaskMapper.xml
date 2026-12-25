@@ -7,9 +7,9 @@
   namespace 必须等于接口全限定名；resultMap 显式映射每一列（项目没开 map-underscore-to-camel-case）。
   可空列全部显式 jdbcType：项目没开 jdbcTypeForNull，漏写时 MyBatis 会退化成 JdbcType.OTHER。
 -->
-<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.SyncTaskMapper">
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskMapper">
 
-    <resultMap id="SyncTaskResultMap" type="com.example.StocktKtService.mybatis.entity.reptilecallv2.SyncTaskEntity">
+    <resultMap id="SyncTaskResultMap" type="com.example.StocktKtService.mybatis.entity.reptilecallv2.task.SyncTaskEntity">
         <id property="id" column="id"/>
         <result property="taskNo" column="task_no"/>
         <result property="taskName" column="task_name"/>
@@ -132,6 +132,19 @@
             attempt_count = attempt_count + 1
         WHERE id = #{id,jdbcType=BIGINT}
           AND status IN ('PENDING', 'PAUSED', 'RUNNING')
+    </update>
+
+    <!--
+      retry 就地重跑：仅允许已结束且有失败明细的终态（PARTIAL_SUCCESS / FAILED）回到 PENDING。
+      finished_at / error_msg 清空，计数由 recomputeCounters 以明细表为准重算（失败数归 0，待执行数 = 被重置的条数）。
+    -->
+    <update id="resetToPending">
+        UPDATE sync_task_v2
+        SET status = 'PENDING',
+            finished_at = NULL,
+            error_msg = NULL
+        WHERE id = #{id,jdbcType=BIGINT}
+          AND status IN ('PARTIAL_SUCCESS', 'FAILED')
     </update>
 
     <update id="markFinished">

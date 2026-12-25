@@ -108,10 +108,98 @@ export function startSyncTask(taskNo: string): Promise<SyncTaskSnapshot> {
   return httpPost<SyncTaskSnapshot>('/v2/reptile/sync-task/start', { taskNo })
 }
 
+/** 水位（检查点）快照：按任务类型查询最近一次成功同步的水位 */
+export interface SyncCheckpointSnapshot {
+  /** 任务类型 / 数据域 */
+  taskType: SyncTaskType | string
+  /** 任务类型中文名 */
+  taskTypeLabel: string
+  /** 该类型是否支持按水位增量更新（仅每日指标 / 关键指标为 true） */
+  supportsIncremental: boolean
+  /** 水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / SNAPSHOT 快照基准日 */
+  cursorName?: string | null
+  /** 最近一次成功覆盖到的业务日期（yyyy-MM-dd）；无记录为 null */
+  cursorDate?: string | null
+  /** 最近一次成功同步完成时间 */
+  lastSuccessAt?: string | null
+  /** 把水位推进到当前值的最新任务 id */
+  lastTaskId?: number | null
+  /** 水位记录最后更新时间 */
+  updatedAt?: string | null
+}
+
+/**
+ * 查询某任务类型的最近水位（供创建任务弹窗回填开始日期）
+ * GET /api/v2/reptile/sync-task/checkpoint
+ */
+export function fetchSyncCheckpoint(taskType: string): Promise<SyncCheckpointSnapshot> {
+  return httpGet<SyncCheckpointSnapshot>('/v2/reptile/sync-task/checkpoint', { taskType })
+}
+
 /**
  * 暂停同步任务（执行中调用只置暂停标志并返回 pausePending=true，当前明细跑完后停止）
  * POST /api/v2/reptile/sync-task/pause
  */
 export function pauseSyncTask(taskNo: string): Promise<SyncTaskSnapshot> {
   return httpPost<SyncTaskSnapshot>('/v2/reptile/sync-task/pause', { taskNo })
+}
+
+/** 失败明细条目 */
+export interface SyncTaskFailedDetailItem {
+  id: number
+  /** 任务内明细业务键，如 TS:600519.SH / 2026-12-24 */
+  bizKey: string
+  /** 股票维度对应的 TS 代码（按日期/期次展开的明细为 null） */
+  tsCode?: string | null
+  /** 业务日期（交易日/报告期末；按股票全历史为 null） */
+  bizDate?: string | null
+  /** 本次上游调用的入参快照（JSON 文本） */
+  paramsJson?: string | null
+  /** 该明细累计执行次数 */
+  attemptCount: number
+  /** 最近一次失败原因 */
+  errorMsg?: string | null
+  startedAt?: string | null
+  finishedAt?: string | null
+  /** 最近一次耗时（毫秒） */
+  costMs: number
+}
+
+/** 失败明细分页结果 */
+export interface SyncTaskFailedDetailPage {
+  taskNo: string
+  taskName: string
+  taskStatus: SyncTaskStatus | string
+  total: number
+  page: number
+  size: number
+  pages: number
+  items: SyncTaskFailedDetailItem[]
+}
+
+/** 失败明细查询参数 */
+export interface SyncTaskFailedDetailParams {
+  taskNo: string
+  /** 页码，从 1 开始，默认 1 */
+  page?: number
+  /** 每页条数，默认 20，范围 1~200 */
+  size?: number
+}
+
+/**
+ * 查询任务失败明细（按明细 id 升序分页）
+ * GET /api/v2/reptile/sync-task/failed-details
+ */
+export function fetchSyncTaskFailedDetails(
+  params: SyncTaskFailedDetailParams,
+): Promise<SyncTaskFailedDetailPage> {
+  return httpGet<SyncTaskFailedDetailPage>('/v2/reptile/sync-task/failed-details', params)
+}
+
+/**
+ * 重跑失败明细：基于原任务的 FAILED 明细新建一个 PENDING 重跑任务（需再调用 /start 开始）
+ * POST /api/v2/reptile/sync-task/retry
+ */
+export function retrySyncTask(taskNo: string): Promise<SyncTaskSnapshot> {
+  return httpPost<SyncTaskSnapshot>('/v2/reptile/sync-task/retry', { taskNo })
 }

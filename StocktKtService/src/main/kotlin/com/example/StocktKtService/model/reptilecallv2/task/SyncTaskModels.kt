@@ -1,4 +1,4 @@
-package com.example.StocktKtService.model.reptilecallv2
+package com.example.StocktKtService.model.reptilecallv2.task
 
 import com.example.StocktKtService.common.exception.BizException
 import com.example.StocktKtService.common.model.PageResult
@@ -63,7 +63,7 @@ enum class SyncTaskStatus {
     RUNNING,          // 执行中（也是进程被杀后「结果不可信、可续跑」的信号）
     PAUSED,           // 已暂停：保留未执行明细，可再次 start 原任务续跑
     SUCCESS,          // 全部明细成功（含 EMPTY 空结果）
-    PARTIAL_SUCCESS,  // 有成功/空结果，也有失败明细（可 retry 建重跑任务）
+    PARTIAL_SUCCESS,  // 有成功/空结果，也有失败明细（可 retry 就地重置失败明细后重新开始）
     FAILED,           // 全部明细失败，或任务级异常
     CANCELED          // 人工取消（预留）
 }
@@ -101,7 +101,7 @@ data class SyncTaskSnapshot(
     @get:Schema(description = "任务类型中文名", example = "每日指标")
     val taskTypeLabel: String,
 
-    @get:Schema(description = "同步模式：FULL / INCREMENTAL / RANGE")
+    @get:Schema(description = "同步模式：FULL 全量（当前创建接口固定 FULL；INCREMENTAL / RANGE 为表字段预留值）")
     val syncMode: String,
 
     @get:Schema(description = "任务状态：PENDING / RUNNING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED / CANCELED")
@@ -122,7 +122,7 @@ data class SyncTaskSnapshot(
     @get:Schema(description = "空结果明细数（上游正常返回 0 行：非交易日/无公告等）", example = "8")
     val emptyCount: Int,
 
-    @get:Schema(description = "失败明细数（可调用 retry 创建重跑任务）", example = "2")
+    @get:Schema(description = "失败明细数（可调用 retry 就地重置为 PENDING 后重新开始）", example = "2")
     val failedCount: Int,
 
     @get:Schema(description = "待执行明细数（含当前正在执行的那一条）", example = "0")
@@ -143,7 +143,7 @@ data class SyncTaskSnapshot(
     @get:Schema(description = "是否已收到暂停请求但尚未真正停下（仅对正在执行的任务为 true）")
     val pausePending: Boolean = false,
 
-    @get:Schema(description = "重跑来源任务 id；普通任务为 null", example = "12")
+    @get:Schema(description = "历史字段：旧版「新建重跑任务」模式下指向原任务 id；现在 retry 在原任务上就地重置，恒为 null", example = "12")
     val retryOfTaskId: Long? = null,
 
     @get:Schema(description = "任务级错误/汇总提示；partial/failed 时会提示失败明细数", example = "有 2 条明细失败")
@@ -217,4 +217,37 @@ data class SyncTaskFailedDetailPage(
     @get:JsonUnwrapped
     @get:Schema(hidden = true)
     val page: PageResult<SyncTaskFailedDetailItem>
+)
+
+/**
+ * 水位（检查点）快照，/checkpoint 出参。
+ *
+ * 前端按任务类型查询后，把 cursorDate 回填到开始日期（水位当天，重叠一天防漏），结束日期保持今天，
+ * 再走 /create 创建任务；无记录（cursorDate=null）表示尚未成功同步过，按全量默认窗口处理。
+ */
+@Schema(description = "同步水位（检查点）快照")
+data class SyncCheckpointSnapshot(
+    @get:Schema(description = "任务类型 / 数据域", example = "PRICE_DAILY")
+    val taskType: String,
+
+    @get:Schema(description = "任务类型中文名", example = "每日指标")
+    val taskTypeLabel: String,
+
+    @get:Schema(description = "该类型是否支持按水位增量更新（仅每日指标 / 关键指标为 true）", example = "true")
+    val supportsIncremental: Boolean,
+
+    @get:Schema(description = "水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / SNAPSHOT 快照基准日；无记录为 null", example = "TRADE_DATE")
+    val cursorName: String? = null,
+
+    @get:Schema(description = "最近一次成功覆盖到的业务日期（yyyy-MM-dd），前端回填为开始日期；无记录为 null（尚无水位）", example = "2026-12-24")
+    val cursorDate: String? = null,
+
+    @get:Schema(description = "最近一次成功同步完成时间（yyyy-MM-dd HH:mm:ss）", example = "2026-12-24 19:00:00")
+    val lastSuccessAt: String? = null,
+
+    @get:Schema(description = "把水位推进到当前值的最新任务 id；无记录为 null", example = "12")
+    val lastTaskId: Long? = null,
+
+    @get:Schema(description = "水位记录最后更新时间（yyyy-MM-dd HH:mm:ss）", example = "2026-12-24 19:00:00")
+    val updatedAt: String? = null
 )

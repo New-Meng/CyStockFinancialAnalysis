@@ -65,4 +65,43 @@
         SELECT COUNT(*) FROM stock_share_out_bonus_v2
     </select>
 
+    <!-- 查询回实体：显式列映射，项目没开驼峰自动映射 -->
+    <resultMap id="ShareOutBonusResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockShareOutBonusEntity">
+        <id column="id" property="id"/>
+        <result column="ts_code" property="tsCode"/>
+        <result column="end_date" property="endDate"/>
+        <result column="div_proc" property="divProc"/>
+        <result column="ann_date" property="annDate"/>
+        <result column="stk_div" property="stkDiv"/>
+        <result column="stk_bo_rate" property="stkBoRate"/>
+        <result column="stk_co_rate" property="stkCoRate"/>
+        <result column="cash_div" property="cashDiv"/>
+        <result column="cash_div_tax" property="cashDivTax"/>
+        <result column="record_date" property="recordDate"/>
+        <result column="ex_date" property="exDate"/>
+        <result column="pay_date" property="payDate"/>
+        <result column="div_listdate" property="divListdate"/>
+        <result column="imp_ann_date" property="impAnnDate"/>
+        <result column="base_date" property="baseDate"/>
+        <result column="base_share" property="baseShare"/>
+    </resultMap>
+
+    <!--
+      图表分红事件点：只取最终方案 div_proc='实施'（同一年度的预披露/预案/股东大会通过不返回）。
+      区间按 COALESCE(ex_date, record_date) 过滤，与 Service 选 rawDate 的口径一致；
+      事件日与分红年度都升序，保证同一年度多条时的顺序稳定。
+    -->
+    <select id="selectImplementedRange" resultMap="ShareOutBonusResultMap">
+        SELECT id, ts_code, end_date, div_proc, ann_date, stk_div, stk_bo_rate, stk_co_rate,
+               cash_div, cash_div_tax, record_date, ex_date, pay_date, div_listdate,
+               imp_ann_date, base_date, base_share
+        FROM stock_share_out_bonus_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND div_proc = '实施'
+          AND COALESCE(ex_date, record_date) &gt;= #{startDate,jdbcType=DATE}
+          AND COALESCE(ex_date, record_date) &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY COALESCE(ex_date, record_date) ASC, end_date ASC
+    </select>
+
 </mapper>

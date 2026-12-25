@@ -3,6 +3,7 @@ package com.example.StocktKtService.mybatis.mapper.reptilecallv2
 import com.example.StocktKtService.mybatis.entity.reptilecallv2.StockPriceDailyEntity
 import org.apache.ibatis.annotations.Mapper
 import org.apache.ibatis.annotations.Param
+import java.time.LocalDate
 
 /**
  * stock_price_daily_v2 表的数据访问接口。
@@ -32,4 +33,16 @@ interface StockPriceDailyMapper {
      *         新增算 1、更新算 2、值未变算 0，所以这个数不等于 list.size
      */
     fun upsertBatch(@Param("list") list: List<StockPriceDailyEntity>): Int
+
+    /**
+     * 查询单只股票在 [startDate, endDate] 内的每日指标，按 trade_date 升序（图表基准序列）。
+     *
+     * 命中唯一索引 uk_ts_code_trade_date 的最左前缀 + 范围扫描，无需额外索引。
+     * 列全部显式映射到 [StockPriceDailyEntity]（项目没开驼峰自动映射，`close` 是关键字）。
+     */
+    fun selectRange(
+        @Param("tsCode") tsCode: String,
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate
+    ): List<StockPriceDailyEntity>
 }

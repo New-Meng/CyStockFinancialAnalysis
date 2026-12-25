@@ -370,5 +370,27 @@
         SELECT COUNT(*) FROM stock_financial_indicator_v2
     </select>
 
+    <!--
+      图表用：单只股票、按报告期筛区间，只 SELECT 调用方指定的指标列（宽表 163 列不全返回）。
+      列名来自 Service 校验过的白名单（StockIndicatorFields.ALL），${col} 用反引号包裹；
+      不要绕过 Service 直接把用户输入拼进 columns。
+
+      用 resultType=java.util.LinkedHashMap 而不是实体：列是动态的，实体没法映射。
+      日期列用 DATE_FORMAT 转成字符串，避免 Map 结果里 DATE 被 MyBatis 转成 java.util.Date 后还要再判类型；
+      指标列 DECIMAL 仍然映射为 BigDecimal，null 保持 null。
+      key 就是 SQL 里的列标签（snake_case），项目没开驼峰转换对 Map 结果也不生效。
+    -->
+    <select id="selectIndicatorRows" resultType="java.util.LinkedHashMap">
+        SELECT DATE_FORMAT(ann_date, '%Y-%m-%d') AS ann_date,
+               DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date
+               <foreach collection="columns" item="col">
+                   , `${col}` AS `${col}`
+               </foreach>
+        FROM stock_financial_indicator_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND end_date &gt;= #{startDate,jdbcType=DATE}
+          AND end_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY end_date ASC
+    </select>
 
 </mapper>

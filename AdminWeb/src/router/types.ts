@@ -8,6 +8,8 @@ export interface RouteMeta {
   icon?: ReactNode
   /** 是否在左侧菜单中隐藏（隐藏后仍可通过地址访问） */
   hideInMenu?: boolean
+  /** 不在菜单中的子页面（如详情页）指定高亮的菜单路径 */
+  activeMenu?: string
 }
 
 /**
