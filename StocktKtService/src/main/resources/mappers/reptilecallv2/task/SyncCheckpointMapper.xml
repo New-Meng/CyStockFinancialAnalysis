@@ -43,6 +43,7 @@
          #{lastSuccessAt,jdbcType=TIMESTAMP},
          #{lastTaskId,jdbcType=BIGINT})
         ON DUPLICATE KEY UPDATE
+        cursor_name = VALUES(cursor_name),
         last_success_at = VALUES(last_success_at),
         last_task_id = CASE
             WHEN VALUES(cursor_date) IS NOT NULL

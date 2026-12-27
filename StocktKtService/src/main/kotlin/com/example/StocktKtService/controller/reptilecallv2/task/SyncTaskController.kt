@@ -15,7 +15,7 @@ import org.springframework.web.bind.annotation.RequestParam
 import org.springframework.web.bind.annotation.RestController
 
 /**
- * 全量同步任务 v2 接口：创建 / 开始 / 暂停 / 状态 / 失败明细 / 重跑 / 列表。
+ * 全量同步任务 v2 接口：创建 / 开始 / 暂停 / 状态 / 删除 / 失败明细 / 重跑 / 列表。
  *
  * 与 ReptileCallController（单次同步接口）分开一个 controller：
  * 单次接口是「调一次上游并同步返回 SyncResult」，这里是「长任务编排」，
@@ -37,10 +37,18 @@ class SyncTaskController(
         description = "创建任务并一次性展开全部明细（任务落 PENDING，调用 /start 才开始执行）。" +
             "taskType 可选：STOCK_BASIC（股票基础信息，1 条明细）、PRICE_DAILY（每日指标，按工作日逐日展开）、" +
             "FINANCIAL_INDICATOR（关键指标，按季度末报告期逐期展开）、" +
-            "SHAREHOLDER_TOTAL（历史股东户数，按股票逐只展开）、SHARE_OUT_BONUS（分红送股，按股票逐只展开）。" +
-            "startDate/endDate 仅 PRICE_DAILY 与 FINANCIAL_INDICATOR 接收：格式 YYYYMMDD，" +
-            "startDate 不传默认 20150101，endDate 不传默认今天（晚于今天按今天截断）。" +
-            "其余三类任务不接受时间参数，传了返回 400"
+            "SHAREHOLDER_TOTAL（历史股东户数；不传日期按股票逐只拉全历史，传日期按公告日逐日展开增量）、" +
+            "SHARE_OUT_BONUS（分红送股；同上）、" +
+            "INCOME_STATEMENT（利润表，按股票逐只同步，合并报表 report_type=1 与单季合并 report_type=2 一起落库）、" +
+            "BALANCE_SHEET（资产负债表，同上两种报表口径一起落库）、" +
+            "CASHFLOW_STATEMENT（现金流量表，同上两种报表口径一起落库）、" +
+            "INDUSTRY（申万行业：一次全量快照，1 条明细 ALL，内部依次同步行业分类树 + 当前成分股(is_new=Y)，两张表各自整表替换，不推进水位）；" +
+            "按股票逐只展开的 5 类都以 stock_code_name_v2 为名单（一只股票一条明细）。" +
+            "startDate/endDate 除整表快照类（STOCK_BASIC / INDUSTRY）外都接收：" +
+            "格式 YYYYMMDD，startDate 不传默认 20150101，endDate 不传默认今天（晚于今天按今天截断）；" +
+            "三大报表的窗口会写进每条明细原样透传上游（利润表是报告期区间，资产负债表 / 现金流量表是公告日区间）；" +
+            "SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 不传日期 = 全量按股票逐只（syncMode=FULL），传了日期 = 按公告日（ann_date）逐日展开、每天一条全市场明细（分红每天两条：ann_date + imp_ann_date 双通道，syncMode=RANGE）；" +
+            "整任务成功后水位记录到窗口止日（不传日期时为创建当天）。STOCK_BASIC / INDUSTRY 不接受时间参数，传了返回 400"
     )
     @PostMapping("/create")
     fun create(
@@ -48,15 +56,15 @@ class SyncTaskController(
         @RequestParam("taskName", required = false) taskName: String?,
 
         @Parameter(
-            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS",
+            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY",
             example = "PRICE_DAILY"
         )
         @RequestParam("taskType", required = false) taskType: String?,
 
-        @Parameter(description = "开始日期 YYYYMMDD；仅 PRICE_DAILY / FINANCIAL_INDICATOR 支持，默认 20150101", example = "20150101")
+        @Parameter(description = "开始日期 YYYYMMDD；整表快照类（STOCK_BASIC / INDUSTRY）不接受；其余默认 20150101（三大报表：利润表为报告期、资产负债/现金流量表为公告日；股东户数/分红送股：公告日）", example = "20150101")
         @RequestParam("startDate", required = false) startDate: String?,
 
-        @Parameter(description = "结束日期 YYYYMMDD；仅 PRICE_DAILY / FINANCIAL_INDICATOR 支持，默认今天", example = "20261224")
+        @Parameter(description = "结束日期 YYYYMMDD；整表快照类不接受；其余默认今天，晚于今天按今天截断；成功后水位记为该日期（申万行业快照不推进水位）", example = "20261224")
         @RequestParam("endDate", required = false) endDate: String?
     ): SyncTaskSnapshot = syncTaskService.createTask(taskName, taskType, startDate, endDate)
 
@@ -65,13 +73,14 @@ class SyncTaskController(
         operationId = "getSyncCheckpointV2",
         description = "按任务类型查询 sync_checkpoint_v2 里最近一次成功同步留下的水位（data_type=taskType、scope_key=ALL）。" +
             "前端切换任务类型时调用：把 cursorDate（yyyy-MM-dd，水位当天，重叠一天防漏）回填到开始日期，结束日期保持今天，" +
-            "再走 /create 创建任务。仅 PRICE_DAILY / FINANCIAL_INDICATOR 支持按水位增量更新（supportsIncremental=true）；" +
+            "再走 /create 创建任务。除 STOCK_BASIC 外均支持按水位增量更新（supportsIncremental=true；三大报表的 cursorDate 为上次任务窗口止日；" +
+            "SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 的 cursorDate 为上次全量/区间更新覆盖到的公告日，前端由开关决定是否按该水位发起区间更新）；" +
             "无水位记录时 cursorDate 等字段为 null，前端按全量默认窗口处理"
     )
     @GetMapping("/checkpoint")
     fun checkpoint(
         @Parameter(
-            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS",
+            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY",
             example = "PRICE_DAILY"
         )
         @RequestParam("taskType", required = false) taskType: String?
@@ -103,6 +112,20 @@ class SyncTaskController(
         @Parameter(description = "任务号", example = "PRC20261224190000-7F3A")
         @RequestParam("taskNo", required = false) taskNo: String?
     ): SyncTaskSnapshot = syncTaskService.pause(taskNo)
+
+    @Operation(
+        summary = "删除同步任务（v2）",
+        operationId = "deleteSyncTaskV2",
+        description = "删除任务主行及其明细（sync_task_v2 / sync_task_detail_v2）；已同步的业务数据与 sync_checkpoint_v2 水位保留，" +
+            "后续增量 / 全量同步不受影响。" +
+            "执行中的任务（本进程正在执行或状态为 RUNNING）返回 409，请先暂停或等待结束后再删（上次进程遗留的 RUNNING 先调 /pause 转 PAUSED）；" +
+            "其余状态（PENDING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED 等）直接删除；任务不存在返回 404"
+    )
+    @PostMapping("/delete")
+    fun delete(
+        @Parameter(description = "任务号", example = "PRC20261224190000-7F3A")
+        @RequestParam("taskNo", required = false) taskNo: String?
+    ): SyncTaskSnapshot = syncTaskService.delete(taskNo)
 
     @Operation(
         summary = "查询同步任务状态（v2）",
@@ -161,7 +184,7 @@ class SyncTaskController(
         @Parameter(description = "状态过滤：PENDING / RUNNING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED / CANCELED")
         @RequestParam("status", required = false) status: String?,
 
-        @Parameter(description = "任务类型过滤：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS")
+        @Parameter(description = "任务类型过滤：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY")
         @RequestParam("taskType", required = false) taskType: String?,
 
         @Parameter(description = "创建时间起（含），支持 yyyy-MM-dd / yyyy-MM-dd HH:mm:ss / yyyyMMdd", example = "2026-12-01")

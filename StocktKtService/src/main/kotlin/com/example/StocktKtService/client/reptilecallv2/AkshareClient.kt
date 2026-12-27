@@ -3,6 +3,16 @@ package com.example.StocktKtService.client.reptilecallv2
 import com.example.StocktKtService.client.AkshareClient as V1AkshareClient
 import com.example.StocktKtService.common.config.AkShareProperties
 import com.example.StocktKtService.common.exception.BizException
+import com.example.StocktKtService.model.reptilecallv2.AkshareBalanceSheetData
+import com.example.StocktKtService.model.reptilecallv2.AkshareBalanceSheetResponse
+import com.example.StocktKtService.model.reptilecallv2.AkshareCashflowStatementData
+import com.example.StocktKtService.model.reptilecallv2.AkshareCashflowStatementResponse
+import com.example.StocktKtService.model.reptilecallv2.AkshareIncomeStatementData
+import com.example.StocktKtService.model.reptilecallv2.AkshareIncomeStatementResponse
+import com.example.StocktKtService.model.reptilecallv2.AkshareIndustryClassifyData
+import com.example.StocktKtService.model.reptilecallv2.AkshareIndustryClassifyResponse
+import com.example.StocktKtService.model.reptilecallv2.AkshareIndustryMemberData
+import com.example.StocktKtService.model.reptilecallv2.AkshareIndustryMemberResponse
 import com.example.StocktKtService.model.reptilecallv2.AkshareShareOutBonusData
 import com.example.StocktKtService.model.reptilecallv2.AkshareShareOutBonusResponse
 import com.example.StocktKtService.model.reptilecallv2.AkshareShareholderTotalData
@@ -235,6 +245,162 @@ class AkshareClient(
         return body.data ?: throw BizException.upstreamError("分红送股(v2)获取失败，请稍后重试")
     }
 
+    /**
+     * v2 利润表（tushare income_vip），一行 = 一只股票一个报告期的一种报表类型。
+     *
+     * 对应 Python 侧 `GET /api/v2/stocks/get-income-statement`，**只支持单只股票**（tsCode 必填）。
+     * 注意参数语义与另外两个报表不同：这里的 [startDate] / [endDate] 是**报告期**区间（不是公告日）。
+     * 不传 [reportType] 时按上游默认只回 report_type=1（合并报表）。
+     */
+    fun getIncomeStatement(
+        tsCode: String?,
+        period: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        reportType: String? = null
+    ): AkshareIncomeStatementData {
+        val params = LinkedHashMap<String, Any?>()
+        tsCode?.let { params["ts_code"] = it }
+        period?.let { params["period"] = it }
+        startDate?.let { params["start_date"] = it }
+        endDate?.let { params["end_date"] = it }
+        reportType?.let { params["report_type"] = it }
+
+        val body = fetch(
+            path = INCOME_STATEMENT_PATH,
+            params = params,
+            type = object : ParameterizedTypeReference<AkshareIncomeStatementResponse>() {},
+            label = "利润表(v2)"
+        )
+        return body.data ?: throw BizException.upstreamError("利润表(v2)获取失败，请稍后重试")
+    }
+
+    /**
+     * v2 资产负债表（tushare balancesheet_vip），一行 = 一只股票一个报告期的一种报表类型。
+     *
+     * 对应 Python 侧 `GET /api/v2/stocks/get-balance-sheet`，**只支持单只股票**（tsCode 必填）。
+     * 与利润表不同：这里的 [startDate] / [endDate] 是**公告日**区间。
+     * 不传 [reportType] 时按上游默认只回 report_type=1（合并报表）。
+     */
+    fun getBalanceSheet(
+        tsCode: String?,
+        period: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        reportType: String? = null
+    ): AkshareBalanceSheetData {
+        val params = LinkedHashMap<String, Any?>()
+        tsCode?.let { params["ts_code"] = it }
+        period?.let { params["period"] = it }
+        startDate?.let { params["start_date"] = it }
+        endDate?.let { params["end_date"] = it }
+        reportType?.let { params["report_type"] = it }
+
+        val body = fetch(
+            path = BALANCE_SHEET_PATH,
+            params = params,
+            type = object : ParameterizedTypeReference<AkshareBalanceSheetResponse>() {},
+            label = "资产负债表(v2)"
+        )
+        return body.data ?: throw BizException.upstreamError("资产负债表(v2)获取失败，请稍后重试")
+    }
+
+    /**
+     * v2 现金流量表（tushare cashflow_vip），一行 = 一只股票一个报告期的一种报表类型。
+     *
+     * 对应 Python 侧 `GET /api/v2/stocks/get-cashflow-statement`，**只支持单只股票**（tsCode 必填）。
+     * 与利润表不同：这里的 [startDate] / [endDate] 是**公告日**区间。
+     * 不传 [reportType] 时按上游默认只回 report_type=1（合并报表）。
+     */
+    fun getCashflowStatement(
+        tsCode: String?,
+        period: String? = null,
+        startDate: String? = null,
+        endDate: String? = null,
+        reportType: String? = null
+    ): AkshareCashflowStatementData {
+        val params = LinkedHashMap<String, Any?>()
+        tsCode?.let { params["ts_code"] = it }
+        period?.let { params["period"] = it }
+        startDate?.let { params["start_date"] = it }
+        endDate?.let { params["end_date"] = it }
+        reportType?.let { params["report_type"] = it }
+
+        val body = fetch(
+            path = CASHFLOW_STATEMENT_PATH,
+            params = params,
+            type = object : ParameterizedTypeReference<AkshareCashflowStatementResponse>() {},
+            label = "现金流量表(v2)"
+        )
+        return body.data ?: throw BizException.upstreamError("现金流量表(v2)获取失败，请稍后重试")
+    }
+
+    /**
+     * v2 申万行业分类（tushare index_classify），一行 = 一个申万行业节点（L1 一级 / L2 二级 / L3 三级）。
+     *
+     * 对应 Python 侧 `GET /api/v2/stocks/get-industry-classify`，参数全部可选、原样透传：
+     * - [indexCode]：指数代码，如 801010.SI
+     * - [level]：分级 L1 / L2 / L3
+     * - [src]：申万版本来源 SW2014 / SW2021（不传走上游默认）
+     * - [parentCode]：父级行业代码（查某行业的下级分类）
+     *
+     * 同步任务全量拉取时不传任何参数（一次拿到整棵分类树，约 300~400 个节点，远低于单次上限 6000）。
+     */
+    fun getIndustryClassify(
+        indexCode: String? = null,
+        level: String? = null,
+        src: String? = null,
+        parentCode: String? = null
+    ): AkshareIndustryClassifyData {
+        val params = LinkedHashMap<String, Any?>()
+        indexCode?.let { params["index_code"] = it }
+        level?.let { params["level"] = it }
+        src?.let { params["src"] = it }
+        parentCode?.let { params["parent_code"] = it }
+
+        val body = fetch(
+            path = INDUSTRY_CLASSIFY_PATH,
+            params = params,
+            type = object : ParameterizedTypeReference<AkshareIndustryClassifyResponse>() {},
+            label = "申万行业分类(v2)"
+        )
+        return body.data ?: throw BizException.upstreamError("申万行业分类(v2)获取失败，请稍后重试")
+    }
+
+    /**
+     * v2 申万行业成分股（tushare index_member_all），一行 = 一只股票在一个申万行业中的归属记录。
+     *
+     * 对应 Python 侧 `GET /api/v2/stocks/get-industry-member`，参数全部可选、原样透传：
+     * - [l1Code] / [l2Code] / [l3Code]：申万一/二/三级行业代码，如 801010.SI
+     * - [tsCode]：TS 股票代码
+     * - [isNew]：是否最新 Y / N
+     *
+     * 注意：不传 isNew 时上游会返回全部历史归属（可能超过单次 10000 行上限并置 truncated=true），
+     * 同步任务固定传 [isNew]="Y" 只取当前最新成分（约 5500 行，一次拉完）。
+     */
+    fun getIndustryMember(
+        l1Code: String? = null,
+        l2Code: String? = null,
+        l3Code: String? = null,
+        tsCode: String? = null,
+        isNew: String? = null
+    ): AkshareIndustryMemberData {
+        val params = LinkedHashMap<String, Any?>()
+        l1Code?.let { params["l1_code"] = it }
+        l2Code?.let { params["l2_code"] = it }
+        l3Code?.let { params["l3_code"] = it }
+        tsCode?.let { params["ts_code"] = it }
+        isNew?.let { params["is_new"] = it }
+
+        val body = fetch(
+            path = INDUSTRY_MEMBER_PATH,
+            params = params,
+            type = object : ParameterizedTypeReference<AkshareIndustryMemberResponse>() {},
+            label = "申万行业成分(v2)"
+        )
+        return body.data ?: throw BizException.upstreamError("申万行业成分(v2)获取失败，请稍后重试")
+    }
+
     private companion object {
         /** v2 股票列表路径，与 base-url 拼成完整地址 */
         const val STOCK_LIST_PATH = "/api/v2/stocks/get-stock-list"
@@ -250,5 +416,20 @@ class AkshareClient(
 
         /** v2 分红送股路径（tushare dividend） */
         const val SHARE_OUT_BONUS_PATH = "/api/v2/stocks/get-share-out-bonus"
+
+        /** v2 利润表路径（tushare income_vip，单只股票） */
+        const val INCOME_STATEMENT_PATH = "/api/v2/stocks/get-income-statement"
+
+        /** v2 资产负债表路径（tushare balancesheet_vip，单只股票） */
+        const val BALANCE_SHEET_PATH = "/api/v2/stocks/get-balance-sheet"
+
+        /** v2 现金流量表路径（tushare cashflow_vip，单只股票） */
+        const val CASHFLOW_STATEMENT_PATH = "/api/v2/stocks/get-cashflow-statement"
+
+        /** v2 申万行业分类路径（tushare index_classify） */
+        const val INDUSTRY_CLASSIFY_PATH = "/api/v2/stocks/get-industry-classify"
+
+        /** v2 申万行业成分路径（tushare index_member_all） */
+        const val INDUSTRY_MEMBER_PATH = "/api/v2/stocks/get-industry-member"
     }
 }

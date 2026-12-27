@@ -119,6 +119,42 @@ class DailyBasicParams:
     end_date: str | None = None             # 结束日期，YYYYMMDD
 
 
+# tushare daily（历史日线）单次返回行数上限（官方文档：单次最大 6000 条记录）。
+DAILY_ROW_LIMIT = 6000
+# daily 默认不返回 ah_vol / ah_amount（文档标 N），必须显式传 fields 才能带上；
+# 这里固定请求业务需要的全部 13 个字段。
+DAILY_FIELDS = (
+    "ts_code,trade_date,open,high,low,close,pre_close,change,"
+    "pct_chg,vol,amount,ah_vol,ah_amount"
+)
+
+
+@dataclass
+class DailyParams:
+    """tushare daily 接口（历史日线）的查询参数。
+
+    一行 = 一只股票的一个交易日，返回开高低收、涨跌额/涨跌幅、成交量额，
+    以及盘后成交量/成交额（ah_vol / ah_amount）。
+
+    实测/文档行为：
+      - 四个查询参数可任意组合，全传 None/空串表示不过滤；
+      - `trade_date` 指定单日（全市场），非交易日返回空表；
+      - `ts_code` + `start_date` / `end_date`：单只股票的一段历史日线；
+      - 只传 `ts_code` 不传日期：返回该股最近若干个交易日（受单次上限约束）；
+      - ah_vol / ah_amount 默认不返回，需通过 fields 显式指定。
+    取值说明对照 tushare 官方文档 daily：
+      - ts_code：TS 股票代码，如 600519.SH
+      - trade_date：交易日期，YYYYMMDD
+      - start_date / end_date：开始/结束日期，YYYYMMDD
+    """
+
+    ts_code: str | None = None              # TS 股票代码，如 600519.SH；不传则全市场
+    trade_date: str | None = None           # 交易日期，YYYYMMDD（单日）
+    start_date: str | None = None           # 开始日期，YYYYMMDD
+    end_date: str | None = None             # 结束日期，YYYYMMDD
+    fields: str = DAILY_FIELDS              # 显式指定返回字段，保证带上 ah_vol / ah_amount
+
+
 # tushare stk_holdernumber 单次返回行数上限（实测值 5500）：
 # 不管是不带条件、还是传很宽的公告日区间、还是按某个 enddate 拉全市场，返回行数都稳定
 # 停在 5500 行不再增长，说明这就是一次能拿到的上限，跨多个报告期必须按公告日/股票分段。
@@ -147,6 +183,138 @@ class HolderNumberParams:
     enddate: str | None = None              # 截止日期（报告期末），YYYYMMDD
     start_date: str | None = None           # 公告开始日期，YYYYMMDD
     end_date: str | None = None             # 公告结束日期，YYYYMMDD
+
+
+# tushare income_vip（利润表）单次返回行数上限：官方文档未明确标注，
+# 镜像文档写「单次最大 10000 条」。本接口 ts_code 必填，单只股票历史最多几百行，
+# 正常不会触顶；仍保留 truncated 标记，与其它 v2 接口口径一致，避免将来放开全市场时静默截断。
+INCOME_ROW_LIMIT = 10000
+
+
+@dataclass
+class IncomeParams:
+    """tushare income_vip 接口（利润表）的查询参数。
+
+    本服务只开放「按单只股票查」，所以 ts_code 必填（上游文档也是 Y）。
+
+    取值说明对照 tushare 官方文档 income / income_vip（两者参数一致）：
+      - ts_code：TS 股票代码，如 600519.SH（必填）
+      - start_date / end_date：**报告期**开始/结束日期，YYYYMMDD（不是公告日）
+      - period：指定报告期，每个季度最后一天的日期，如 20171231 表示年报、20250930 表示三季报
+      - report_type：报表类型，str 类型。1 = 合并报表（累计口径），2 = 单季合并（单季口径）；
+        不传时由 tushare 按默认值处理（默认 1）
+    """
+
+    ts_code: str                            # TS 股票代码，如 600519.SH（必填）
+    start_date: str | None = None           # 报告期开始日期，YYYYMMDD
+    end_date: str | None = None             # 报告期结束日期，YYYYMMDD
+    period: str | None = None               # 指定报告期，如 20171231（年报）/ 20250930（三季报）
+    report_type: str | None = None          # 报表类型：1 累计 / 2 单季；None 用上游默认
+
+
+# tushare balancesheet_vip（资产负债表）单次返回行数上限：与 income_vip 同口径，
+# 官方文档写「单次最大 10000 条」。ts_code 必填时单只股票历史最多几百行，
+# 正常不会触顶；保留 truncated 标记，避免将来放开全市场时静默截断。
+BALANCE_SHEET_ROW_LIMIT = 10000
+
+
+@dataclass
+class BalanceSheetParams:
+    """tushare balancesheet_vip 接口（资产负债表）的查询参数。
+
+    本服务只开放「按单只股票查」，所以 ts_code 必填（上游文档也是 Y）。
+
+    取值说明对照 tushare 官方文档 balancesheet / balancesheet_vip：
+      - ts_code：TS 股票代码，如 600519.SH（必填）
+      - period：报告期，每个季度最后一天的日期，如 20171231 表示年报、
+        20170630 表示半年报、20170930 表示三季报
+      - report_type：报表类型，str 类型。1 = 合并报表，2 = 单季合并；
+        不传时由 tushare 按默认值处理（默认 1）
+      - start_date / end_date：公告日开始/结束日期，YYYYMMDD
+    """
+
+    ts_code: str                            # TS 股票代码，如 600519.SH（必填）
+    period: str | None = None               # 指定报告期，如 20171231（年报）/ 20170630（半年报）
+    report_type: str | None = None          # 报表类型：1 合并报表 / 2 单季合并；None 用上游默认
+    start_date: str | None = None           # 公告日开始日期，YYYYMMDD
+    end_date: str | None = None             # 公告日结束日期，YYYYMMDD
+
+
+# tushare cashflow_vip（现金流量表）单次返回行数上限：与 income_vip / balancesheet_vip 同口径，
+# 官方文档写「单次最大 10000 条」。ts_code 必填时单只股票历史最多几百行，
+# 正常不会触顶；保留 truncated 标记，避免将来放开全市场时静默截断。
+CASHFLOW_ROW_LIMIT = 10000
+
+
+@dataclass
+class CashflowParams:
+    """tushare cashflow_vip 接口（现金流量表）的查询参数。
+
+    本服务只开放「按单只股票查」，所以 ts_code 必填（上游文档也是 Y）。
+
+    取值说明对照 tushare 官方文档 cashflow / cashflow_vip：
+      - ts_code：TS 股票代码，如 600519.SH（必填）
+      - period：报告期，每个季度最后一天的日期，如 20171231 表示年报、
+        20170630 表示半年报、20170930 表示三季报
+      - report_type：报表类型，str 类型。1 = 合并报表，2 = 单季合并；
+        不传时由 tushare 按默认值处理（默认 1）
+      - start_date / end_date：公告日开始/结束日期，YYYYMMDD
+    """
+
+    ts_code: str                            # TS 股票代码，如 600519.SH（必填）
+    period: str | None = None               # 指定报告期，如 20171231（年报）/ 20170630（半年报）
+    report_type: str | None = None          # 报表类型：1 合并报表 / 2 单季合并；None 用上游默认
+    start_date: str | None = None           # 公告日开始日期，YYYYMMDD
+    end_date: str | None = None             # 公告日结束日期，YYYYMMDD
+
+
+# tushare index_classify（申万行业分类）单次返回行数上限：分类树规模很小（百级），
+# 6000 按其它接口量级留足余量；保留 truncated 以与 v2 其它接口口径一致。
+INDUSTRY_CLASSIFY_ROW_LIMIT = 6000
+
+# 申万行业分类版本固定用 SW2021：不传 src 时上游可能返回老版本（SW2014）数据，
+# 这里写死 2021 版，避免接口入参或上游默认值带回旧分类。
+INDUSTRY_CLASSIFY_SRC = "SW2021"
+
+
+@dataclass
+class IndustryClassifyParams:
+    """tushare index_classify 接口（申万行业分类）的查询参数。
+
+    返回申万行业分类树（L1 一级 / L2 二级 / L3 三级），一行 = 一个行业分类。
+    取值说明对照 tushare 官方文档 index_classify：
+      - index_code：指数代码，如 801010.SI
+      - level：行业分级，L1 / L2 / L3
+      - parent_code：父级代码，如 801010.SI（查它的下级行业）
+    src（分类版本）固定为 SW2021，由 fetch_industry_classify 统一写入，不开放入参。
+    """
+
+    index_code: str | None = None           # 指数代码，如 801010.SI
+    level: str | None = None                # 行业分级：L1 / L2 / L3
+    parent_code: str | None = None          # 父级代码，如 801010.SI
+
+
+# tushare index_member_all（申万行业成分）单次返回行数上限：全量含历史成分可能上万，
+# 按 10000 留足并保留 truncated 标记；触顶时应按 l1/l2/l3 或 is_new 分批查。
+INDUSTRY_MEMBER_ROW_LIMIT = 10000
+
+
+@dataclass
+class IndustryMemberParams:
+    """tushare index_member_all 接口（申万行业成分）的查询参数。
+
+    一行 = 一只股票在一个申万行业里的归属记录（含纳入/剔除日期）。
+    取值说明对照 tushare 官方文档 index_member_all：
+      - l1_code / l2_code / l3_code：申万一级/二级/三级行业代码，如 801010.SI
+      - ts_code：TS 股票代码，如 600519.SH
+      - is_new：是否最新，Y 是 / N 否（只取当前成分传 Y）
+    """
+
+    l1_code: str | None = None              # 申万一级行业代码，如 801010.SI
+    l2_code: str | None = None              # 申万二级行业代码
+    l3_code: str | None = None              # 申万三级行业代码
+    ts_code: str | None = None              # TS 股票代码，如 600519.SH
+    is_new: str | None = None               # 是否最新：Y 是 / N 否
 
 
 class TuShareClient:
@@ -234,6 +402,31 @@ class TuShareClient:
 
         return df
 
+    # 历史日线（tushare daily）：单日全市场、单只股票区间、或按 trade_date 查询
+    def fetch_daily(self, params: DailyParams) -> pd.DataFrame:
+        """调用 tushare daily 接口，返回原始 DataFrame。
+
+        一行 = 一只股票的一个交易日，包含开高低收/涨跌额/涨跌幅/成交量额，
+        以及显式通过 fields 请求的盘后成交量额（ah_vol / ah_amount）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+
+        try:
+            df: pd.DataFrame = self._pro.daily(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询历史日线失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回历史日线数据")
+
+        return df
+
     # 每日指标（tushare daily_basic）：单日全市场、单只股票区间、或不传条件取最近交易日
     def fetch_daily_basic(self, params: DailyBasicParams) -> pd.DataFrame:
         """调用 tushare daily_basic 接口，返回原始 DataFrame。
@@ -282,5 +475,129 @@ class TuShareClient:
 
         if df is None:
             raise TuShareClientError("tushare 未返回股东户数数据")
+
+        return df
+
+    # 利润表（tushare income_vip）：按单只股票查，可按报告期 / 报告期区间与报表类型过滤
+    def fetch_income(self, params: IncomeParams) -> pd.DataFrame:
+        """调用 tushare income_vip 接口，返回原始 DataFrame。
+
+        一行 = 一只股票一个报告期的一种报表类型（report_type=1 累计 / 2 单季）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+
+        try:
+            df: pd.DataFrame = self._pro.income_vip(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询利润表失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回利润表数据")
+
+        return df
+
+    # 资产负债表（tushare balancesheet_vip）：按单只股票查，可按报告期与报表类型过滤
+    def fetch_balance_sheet(self, params: BalanceSheetParams) -> pd.DataFrame:
+        """调用 tushare balancesheet_vip 接口，返回原始 DataFrame。
+
+        一行 = 一只股票一个报告期的一种报表类型（report_type=1 合并报表 / 2 单季合并）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+
+        try:
+            df: pd.DataFrame = self._pro.balancesheet_vip(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询资产负债表失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回资产负债表数据")
+
+        return df
+
+    # 现金流量表（tushare cashflow_vip）：按单只股票查，可按报告期与报表类型过滤
+    def fetch_cashflow(self, params: CashflowParams) -> pd.DataFrame:
+        """调用 tushare cashflow_vip 接口，返回原始 DataFrame。
+
+        一行 = 一只股票一个报告期的一种报表类型（report_type=1 合并报表 / 2 单季合并）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+
+        try:
+            df: pd.DataFrame = self._pro.cashflow_vip(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询现金流量表失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回现金流量表数据")
+
+        return df
+
+    # 申万行业分类（tushare index_classify）：按分级 / 来源 / 父级 / 指数代码过滤
+    def fetch_industry_classify(
+        self, params: IndustryClassifyParams
+    ) -> pd.DataFrame:
+        """调用 tushare index_classify 接口，返回原始 DataFrame。
+
+        一行 = 一个申万行业分类（L1/L2/L3）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+        # 分类版本固定 SW2021：上游不传 src 时会返回老版本分类
+        kwargs["src"] = INDUSTRY_CLASSIFY_SRC
+
+        try:
+            df: pd.DataFrame = self._pro.index_classify(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询申万行业分类失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回申万行业分类数据")
+
+        return df
+
+    # 申万行业成分（tushare index_member_all）：按行业代码 / 股票代码 / 是否最新过滤
+    def fetch_industry_member(self, params: IndustryMemberParams) -> pd.DataFrame:
+        """调用 tushare index_member_all 接口，返回原始 DataFrame。
+
+        一行 = 一只股票在一个申万行业中的归属记录（含 in_date / out_date / is_new）。
+        查不到数据属于合法结果，所以只有 df 为 None 才算失败，空表交给上层返回空列表。
+        """
+        # 只把有值的查询条件传给 tushare，None/空串视为不过滤该字段
+        kwargs = {
+            key: value
+            for key, value in asdict(params).items()
+            if value not in (None, "")
+        }
+
+        try:
+            df: pd.DataFrame = self._pro.index_member_all(**kwargs)
+        except Exception as exc:  # noqa: BLE001 tushare 抛出的异常类型不稳定，统一收口
+            raise TuShareClientError(f"tushare 查询申万行业成分失败：{exc}") from exc
+
+        if df is None:
+            raise TuShareClientError("tushare 未返回申万行业成分数据")
 
         return df

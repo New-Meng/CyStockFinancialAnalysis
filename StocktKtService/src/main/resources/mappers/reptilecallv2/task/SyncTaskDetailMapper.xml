@@ -82,6 +82,12 @@
           AND status = #{status,jdbcType=VARCHAR}
     </select>
 
+    <!-- 删除某任务的全部明细（任务删除时先删明细再删任务主行，同一事务） -->
+    <delete id="deleteByTaskId">
+        DELETE FROM sync_task_detail_v2
+        WHERE task_id = #{taskId,jdbcType=BIGINT}
+    </delete>
+
     <!--
       把停在 RUNNING 的明细重置回 PENDING（进程被杀/重启的恢复动作）：
       保留 attempt_count（能看出重试过几次），仅恢复状态；下次 claim 会重写 started_at 与 error_msg。

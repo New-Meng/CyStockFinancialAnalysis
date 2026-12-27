@@ -21,6 +21,9 @@ interface SyncTaskMapper {
 
     fun selectByTaskNo(taskNo: String): SyncTaskEntity?
 
+    /** 删除任务主行（调用方在同一事务内先删明细；水位表与业务数据表不动） */
+    fun deleteById(@Param("id") id: Long): Int
+
     /** 按状态查（用于启动前检查是否有上次进程中断遗留的 RUNNING 任务） */
     fun selectByStatus(status: String): List<SyncTaskEntity>
 

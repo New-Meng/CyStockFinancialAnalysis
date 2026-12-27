@@ -22,6 +22,10 @@ import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncCheckpo
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskDetailMapper
 import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskMapper
 import com.example.StocktKtService.service.reptilecall.DbTableProbeService
+import com.example.StocktKtService.service.reptilecallv2.BalanceSheetSyncService
+import com.example.StocktKtService.service.reptilecallv2.CashflowStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.IncomeStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.IndustrySyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
@@ -49,7 +53,8 @@ import java.util.concurrent.atomic.AtomicInteger
  * 全量同步任务 v2 的编排与执行（对应 sync_task_v2 / sync_task_detail_v2 / sync_checkpoint_v2）。
  *
  * 生命周期：
- *   create  校验入参 → 展开明细（一次性批量落库）→ 任务 PENDING（sync_mode=FULL，全量）
+ *   create  校验入参 → 展开明细（一次性批量落库）→ 任务 PENDING
+ *           （sync_mode=FULL 全量；股东户数 / 分红送股传了日期时为 RANGE 按公告日区间更新）
  *   checkpoint 查某任务类型的最近水位（sync_checkpoint_v2），供前端回填开始日期做增量更新
  *   start   领取任务（PENDING/PAUSED/遗留 RUNNING → RUNNING）→ 提交后台线程池 → 立即返回快照
  *   pause   执行中：置协作式暂停标志，当前明细跑完后停下，任务置 PAUSED、未执行明细保留 PENDING；
@@ -59,7 +64,8 @@ import java.util.concurrent.atomic.AtomicInteger
  *
  * 明细状态与任务状态（为什么不把 0 行当失败）：
  *   - 每日指标的非交易日、股东/分红某些股票无历史，上游都正常返回 0 行，记 EMPTY，不算 FAILED、不参与重跑；
- *   - 例外：STOCK_BASIC 全市场快照返回 0 行必然是异常，按 FAILED 记（否则空快照会被当成成功）。
+ *   - 例外：整表快照类（STOCK_BASIC / INDUSTRY）返回 0 行必然是异常，
+ *     按 FAILED 记（否则空快照会被当成成功）。
  *
  * 并发与恢复：
  *   - 单实例同一时刻只允许一个任务在跑（activeTaskId + lifecycleLock，等价于旧的 running 标志）；
@@ -91,6 +97,10 @@ class SyncTaskService(
     private val stockPriceSyncService: StockPriceSyncService,
     private val shareholderTotalSyncService: ShareholderTotalSyncService,
     private val shareOutBonusSyncService: ShareOutBonusSyncService,
+    private val incomeStatementSyncService: IncomeStatementSyncService,
+    private val balanceSheetSyncService: BalanceSheetSyncService,
+    private val cashflowStatementSyncService: CashflowStatementSyncService,
+    private val industrySyncService: IndustrySyncService,
     private val dbTableProbeService: DbTableProbeService,
     private val properties: SyncTaskProperties,
     private val objectMapper: ObjectMapper,
@@ -123,9 +133,13 @@ class SyncTaskService(
      * 创建全量同步任务并展开明细（任务落 PENDING，不自动开始）。
      *
      * @param taskName  任务名称（必填，<=128 字符）
-     * @param taskType  STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS
-     * @param startDate 仅 PRICE_DAILY / FINANCIAL_INDICATOR 接收，YYYYMMDD；不传默认 20150101
-     * @param endDate   仅 PRICE_DAILY / FINANCIAL_INDICATOR 接收，YYYYMMDD；不传默认今天，晚于今天按今天截断
+     * @param taskType  STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS /
+     *                  INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY
+     * @param startDate 除全市场快照类（STOCK_BASIC / INDUSTRY）外都接收，YYYYMMDD；
+     *                  不传默认 20150101。
+     *                  SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 是「可选时间窗口」：不传日期按股票逐只全量，
+     *                  传了（任一）按公告日区间逐日展开增量，syncMode=RANGE
+     * @param endDate   同上；不传默认今天，晚于今天按今天截断
      */
     fun createTask(
         taskName: String?,
@@ -138,23 +152,33 @@ class SyncTaskService(
         val type = SyncTaskType.parse(taskType)
         val startRaw = startDate?.trim().orEmpty()
         val endRaw = endDate?.trim().orEmpty()
+        val hasRange = startRaw.isNotEmpty() || endRaw.isNotEmpty()
 
-        // 按股票全历史 / 整表快照类任务没有时间维度：传了就 400，避免调用方以为传了会生效
-        if (!type.needsDateRange && (startRaw.isNotEmpty() || endRaw.isNotEmpty())) {
+        // 整表快照类任务不接收时间参数：传了就 400，避免调用方以为传了会生效
+        if (!type.needsDateRange && hasRange) {
             throw BizException.badRequest(
                 "任务类型 ${type.name}（${type.label}）不接受 startDate/endDate；" +
-                    "仅 PRICE_DAILY（每日指标）与 FINANCIAL_INDICATOR（关键指标）支持时间范围"
+                    "仅全市场快照类任务（STOCK_BASIC / INDUSTRY）不支持时间范围，其余类型均可传"
             )
         }
 
         val plan = when (type) {
-            SyncTaskType.STOCK_BASIC -> buildStockBasicPlan()
+            // 整表快照类：一次上游调用拉全量（股票基础信息 / 申万行业分类+成分股），明细只有 1 条 ALL
+            SyncTaskType.STOCK_BASIC,
+            SyncTaskType.INDUSTRY -> buildSnapshotPlan()
             SyncTaskType.PRICE_DAILY -> buildPriceDailyPlan(startRaw, endRaw)
             SyncTaskType.FINANCIAL_INDICATOR -> buildIndicatorPlan(startRaw, endRaw)
-            SyncTaskType.SHAREHOLDER_TOTAL, SyncTaskType.SHARE_OUT_BONUS -> buildByStockPlan(type)
+            // 股东户数 / 分红送股：没传日期 = 按股票逐只拉全历史（全量）；传了日期 = 按公告日逐日展开（区间更新）
+            SyncTaskType.SHAREHOLDER_TOTAL,
+            SyncTaskType.SHARE_OUT_BONUS ->
+                if (hasRange) buildAnnouncementDayPlan(type, startRaw, endRaw) else buildByStockPlan(type)
+            SyncTaskType.INCOME_STATEMENT,
+            SyncTaskType.BALANCE_SHEET,
+            SyncTaskType.CASHFLOW_STATEMENT -> buildStatementPlan(type, startRaw, endRaw)
         }
-        // 全量任务一律推进水位：窗口全量/指定区间跑完后，数据水位就到 data_end_date
-        return persistTask(name, type, SYNC_MODE_FULL, advanceCheckpoint = 1, plan = plan)
+        // 任务一律推进水位：全量跑完水位到 data_end_date（全量=创建当天）；区间更新跑完水位到窗口止日
+        val syncMode = if (type.byAnnouncementRange() && hasRange) SYNC_MODE_RANGE else SYNC_MODE_FULL
+        return persistTask(name, type, syncMode, advanceCheckpoint = 1, plan = plan)
     }
 
     /**
@@ -162,8 +186,11 @@ class SyncTaskService(
      *
      * 前端切换任务类型时调用，把 cursorDate 回填到开始日期，结束日期保持今天，再调用 createTask；
      * 无记录（或 cursor_date 为空）时 cursorDate 返回 null，由前端按全量默认窗口处理。
+     * 三张财务报表的 cursorDate 是上次任务窗口的结束日期，回填后本次从该日接着增量同步。
      *
-     * @param taskType STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS
+     *
+     * @param taskType STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS /
+     *                 INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY
      */
     fun checkpoint(taskType: String?): SyncCheckpointSnapshot {
         ensureTablesReady()
@@ -335,6 +362,39 @@ class SyncTaskService(
                     else -> toSnapshot(task)
                 }
             }
+        }
+    }
+
+    /**
+     * 删除同步任务（只删任务主行与明细行，已同步的业务数据和水位保留）。
+     *
+     * - 执行中的任务（本进程 activeTaskId 命中或 DB 状态为 RUNNING）返回 409，避免后台线程写完收尾时找不到任务、
+     *   水位不推进且占位不释放；上次进程遗留的 RUNNING 需先调 pause 转 PAUSED 再删；
+     * - 其余状态（PENDING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED 等）在同一事务内删除明细与任务主行；
+     * - 绝不触碰 sync_checkpoint_v2 与业务数据表：水位不会回退，后续增量 / 全量同步按原逻辑继续。
+     */
+    fun delete(taskNo: String?): SyncTaskSnapshot {
+        ensureTablesReady()
+        val task = requireTask(taskNo)
+        val taskId = task.id ?: throw BizException.systemError("任务缺少主键 id")
+        return synchronized(lifecycleLock) {
+            // 锁内重新读取，避免检查后、删除前被 start 抢先改成 RUNNING
+            val latest = taskMapper.selectById(taskId)
+                ?: throw BizException(ErrorCode.NOT_FOUND.code, "任务不存在：${task.taskNo}")
+            if (activeTaskId == taskId || latest.status == SyncTaskStatus.RUNNING.name) {
+                throw BizException.conflict(
+                    "任务 ${latest.taskNo} 正在执行中，请先暂停或等待执行结束后再删除"
+                )
+            }
+            tx.executeWithoutResult {
+                detailMapper.deleteByTaskId(taskId)
+                taskMapper.deleteById(taskId)
+            }
+            log.info(
+                "删除同步任务 taskNo={} type={} status={} 明细数={}（业务数据与水位保留）",
+                latest.taskNo, latest.taskType, latest.status, latest.detailCount
+            )
+            toSnapshot(latest)
         }
     }
 
@@ -515,8 +575,13 @@ class SyncTaskService(
         val details: List<SyncTaskDetailEntity>
     )
 
-    /** 股票基础信息：一次上游调用拉全市场快照，明细只有 1 条 ALL */
-    private fun buildStockBasicPlan(): TaskPlan {
+    /**
+     * 整表快照类：股票基础信息 / 申万行业（分类树 + 当前成分股）。
+     * 明细只有 1 条 ALL：申万行业这一条内部依次调两次上游（分类、成分），两张表各自整表替换；
+     * 失败重跑的最小粒度就是这一条明细（两表都幂等重做）。
+     * data_end_date 记创建当天（快照基准日）；两类快照任务都不推进水位，见 [advanceCheckpoint]。
+     */
+    private fun buildSnapshotPlan(): TaskPlan {
         val today = LocalDate.now()
         val params = jsonOf(mapOf("scope" to SCOPE_ALL_VALUE))
         return TaskPlan(
@@ -598,20 +663,16 @@ class SyncTaskService(
     }
 
     /**
-     * 历史股东户数 / 分红送股：按股票逐只展开（明细 = 一只股票，调用 tsCode 口径拉该股全历史）。
+     * 历史股东户数 / 分红送股 · 全量模式（未传 startDate/endDate）：按股票逐只展开
+     * （明细 = 一只股票，调用 tsCode 口径拉该股全历史）。
      *
      * 为什么不按公告日/报告期整段拉：全市场口径单次上限 5500（股东）/ 3000（分红）行，
      * 一期/一段区间就触顶截断，且截断后无法按股票定位重跑；逐只拉每只约 90~110 行，安全且失败重跑粒度正好是一只。
      * 名单取 stock_code_name_v2（与业务表同一套 ts_code）；空表时拒绝创建并提示先跑 STOCK_BASIC。
+     * 整任务成功后水位记到 data_end_date（创建当天），表示「截至该日全市场全历史已覆盖」。
      */
     private fun buildByStockPlan(type: SyncTaskType): TaskPlan {
-        val codes = stockCodeNameMapper.selectAllTsCodes()
-        if (codes.isEmpty()) {
-            throw BizException.localDbError(
-                "股票列表（stock_code_name_v2）为空，无法展开 ${type.label} 同步明细；" +
-                    "请先创建并执行 STOCK_BASIC（股票基础信息）任务同步股票列表"
-            )
-        }
+        val codes = requireStockCodes(type)
         val today = LocalDate.now()
         val details = codes.map { code ->
             detail(
@@ -627,6 +688,118 @@ class SyncTaskService(
             paramsJson = jsonOf(mapOf("scope" to SCOPE_ALL_VALUE, "stockCount" to codes.size)),
             details = details
         )
+    }
+
+    /**
+     * 历史股东户数 / 分红送股 · 按公告日区间更新模式（传了 startDate 或 endDate）：
+     * 区间内**每个自然日**展开 1 条（股东户数）或 2 条（分红送股双通道），执行时按单日公告拉全市场。
+     *
+     * 四个刻意的选择：
+     * 1. **按自然日而不是工作日**：实测分红 ann_date 大量落在周六（调休日），按工作日展开会漏公告；
+     * 2. **不用公告日区间直接查上游**：股东户数 start_date/end_date 单周就可达 7074 行，
+     *    超过 5500 行上限会被静默截断；分红上游干脆只收单日 ann_date。逐日后单日最大
+     *    2020 行（股东）/ 1777 行（分红），都在上限内；
+     * 3. **分红送股双通道**：同一 (ts_code, end_date, div_proc) 从预案变「实施」时可能只改 imp_ann_date、
+     *    ann_date 不变，只扫 ann_date 会漏状态推进 → 每天两条：
+     *    ANN:yyyyMMdd（annDate 通道）+ IMP:yyyyMMdd（impAnnDate 通道）；
+     * 4. **data_end_date = 窗口止日**：整任务成功后水位推进到 endDate，下次回填即从这里接着增量。
+     */
+    private fun buildAnnouncementDayPlan(type: SyncTaskType, startRaw: String, endRaw: String): TaskPlan {
+        val (start, end) = resolveWindow(startRaw, endRaw)
+        val dualChannel = type == SyncTaskType.SHARE_OUT_BONUS
+        val details = mutableListOf<SyncTaskDetailEntity>()
+        var day = start
+        while (!day.isAfter(end)) {
+            val compact = day.format(COMPACT_DATE)
+            details += detail(
+                bizKey = "ANN:$compact",
+                bizDate = day,
+                tsCode = null,
+                paramsJson = jsonOf(mapOf("annDate" to compact))
+            )
+            if (dualChannel) {
+                details += detail(
+                    bizKey = "IMP:$compact",
+                    bizDate = day,
+                    tsCode = null,
+                    paramsJson = jsonOf(mapOf("impAnnDate" to compact))
+                )
+            }
+            day = day.plusDays(1)
+        }
+        val compactStart = start.format(COMPACT_DATE)
+        val compactEnd = end.format(COMPACT_DATE)
+        return TaskPlan(
+            dataStartDate = start,
+            dataEndDate = end,
+            paramsJson = jsonOf(
+                linkedMapOf(
+                    "scope" to SCOPE_ALL_VALUE,
+                    "startDate" to compactStart,
+                    "endDate" to compactEnd
+                )
+            ),
+            details = details
+        )
+    }
+
+    /** 股东户数 / 分红送股：不传日期=按股票全量，传日期=按公告日逐日区间更新 */
+    private fun SyncTaskType.byAnnouncementRange(): Boolean =
+        this == SyncTaskType.SHAREHOLDER_TOTAL || this == SyncTaskType.SHARE_OUT_BONUS
+
+    /**
+     * 三张财务报表（利润表 / 资产负债表 / 现金流量表）：仍按股票逐只展开（一只股票一条明细），
+     * 但每条明细都带上任务级时间窗口（startDate / endDate），执行时原样透传给上游：
+     * - 利润表：窗口是**报告期**区间；
+     * - 资产负债表 / 现金流量表：窗口是**公告日**区间。
+     *
+     * 窗口统一经 [resolveWindow] 解析：不传默认 20150101~今天，晚于今天按今天截断；
+     * data_start_date / data_end_date 即窗口起止，整任务 SUCCESS 时水位 cursor_date 推进到窗口止日。
+     */
+    private fun buildStatementPlan(type: SyncTaskType, startRaw: String, endRaw: String): TaskPlan {
+        val (start, end) = resolveWindow(startRaw, endRaw)
+        val compactStart = start.format(COMPACT_DATE)
+        val compactEnd = end.format(COMPACT_DATE)
+        val codes = requireStockCodes(type)
+        val details = codes.map { code ->
+            detail(
+                bizKey = "TS:$code",
+                bizDate = null,
+                tsCode = code,
+                paramsJson = jsonOf(
+                    linkedMapOf(
+                        "tsCode" to code,
+                        "startDate" to compactStart,
+                        "endDate" to compactEnd
+                    )
+                )
+            )
+        }
+        return TaskPlan(
+            dataStartDate = start,
+            dataEndDate = end,
+            paramsJson = jsonOf(
+                linkedMapOf(
+                    "scope" to SCOPE_ALL_VALUE,
+                    "stockCount" to codes.size,
+                    "startDate" to compactStart,
+                    "endDate" to compactEnd
+                )
+            ),
+            details = details
+        )
+    }
+
+    /** 读取股票名单（stock_code_name_v2）；空表时拒绝创建并提示先跑 STOCK_BASIC */
+    private fun requireStockCodes(type: SyncTaskType): List<String> {
+        val codes = stockCodeNameMapper.selectAllTsCodes()
+        if (codes.isEmpty()) {
+            throw BizException.localDbError(
+                "股票列表（stock_code_name_v2）为空，无法展开 ${type.label} 同步明细；" +
+                    "请先创建并执行 STOCK_BASIC（股票基础信息）任务同步股票列表"
+            )
+        }
+        return codes
     }
 
     private fun detail(bizKey: String, bizDate: LocalDate?, tsCode: String?, paramsJson: String) =
@@ -803,9 +976,10 @@ class SyncTaskService(
         try {
             val result = executeDetail(type, detail)
             val cost = System.currentTimeMillis() - startMs
-            // 全市场快照返回空列表必然是异常（上游抽风），不能当 EMPTY 成功结束
-            if (type == SyncTaskType.STOCK_BASIC && result.total == 0) {
-                throw BizException.upstreamError("上游返回空股票列表，本次没有写入任何数据")
+            // 整表快照类（股票基础信息 / 申万行业）返回空列表必然是异常（上游抽风），
+            // 不能当 EMPTY 成功结束，否则空快照会被当成同步成功
+            if (type in FULL_SNAPSHOT_TYPES && result.total == 0) {
+                throw BizException.upstreamError("上游返回空${type.label}数据，本次没有写入任何数据")
             }
             val detailStatus = if (result.total == 0) {
                 SyncTaskDetailStatus.EMPTY
@@ -871,6 +1045,9 @@ class SyncTaskService(
         return when (type) {
             SyncTaskType.STOCK_BASIC -> stockCodeNameSyncService.syncStockList()
 
+            // 申万行业：1 条明细 ALL 内依次同步分类树 + 当前成分股（各自整表替换，不推进水位）
+            SyncTaskType.INDUSTRY -> industrySyncService.syncIndustryAll()
+
             SyncTaskType.PRICE_DAILY -> stockPriceSyncService.syncStockPrice(
                 tsCode = null,
                 tradeDate = requiredParam(params, "tradeDate", detail),
@@ -886,21 +1063,103 @@ class SyncTaskService(
                 tsCode = null
             )
 
-            SyncTaskType.SHAREHOLDER_TOTAL -> shareholderTotalSyncService.syncShareholderTotal(
-                tsCode = requiredParam(params, "tsCode", detail),
-                annDate = null,
-                enddate = null,
-                startDate = null,
-                endDate = null
-            )
+            // 股东户数 / 分红送股明细有两种形态：
+            //   · 全量：params = {tsCode}，按股票拉全历史；
+            //   · 公告日区间更新：params = {annDate}（分红另有 {impAnnDate} 通道），按单日公告拉全市场。
+            SyncTaskType.SHAREHOLDER_TOTAL -> {
+                val tsCode = optionalParam(params, "tsCode")
+                val annDate = optionalParam(params, "annDate")
+                if (tsCode == null && annDate == null) {
+                    throw BizException.badRequest("股东户数明细缺少 tsCode / annDate 入参（detailId=${detail.id}）")
+                }
+                shareholderTotalSyncService.syncShareholderTotal(
+                    tsCode = tsCode,
+                    annDate = annDate,
+                    enddate = null,
+                    startDate = null,
+                    endDate = null
+                )
+            }
 
-            SyncTaskType.SHARE_OUT_BONUS -> shareOutBonusSyncService.syncShareOutBonus(
-                tsCode = requiredParam(params, "tsCode", detail),
-                annDate = null,
-                recordDate = null,
-                exDate = null,
-                impAnnDate = null,
-                divProc = null
+            SyncTaskType.SHARE_OUT_BONUS -> {
+                val tsCode = optionalParam(params, "tsCode")
+                val annDate = optionalParam(params, "annDate")
+                val impAnnDate = optionalParam(params, "impAnnDate")
+                if (tsCode == null && annDate == null && impAnnDate == null) {
+                    throw BizException.badRequest("分红送股明细缺少 tsCode / annDate / impAnnDate 入参（detailId=${detail.id}）")
+                }
+                shareOutBonusSyncService.syncShareOutBonus(
+                    tsCode = tsCode,
+                    annDate = annDate,
+                    recordDate = null,
+                    exDate = null,
+                    impAnnDate = impAnnDate,
+                    divProc = null
+                )
+            }
+
+            // 利润表 / 现金流量表是期间累计数，合并报表（1）与单季合并（2）两种口径都拉，按幂等键一起落库；
+            // 资产负债表是时点余额表，不存在累计/单季之分，只调一次（不传 reportType，上游默认只回合并报表 1）
+            SyncTaskType.INCOME_STATEMENT -> {
+                val tsCode = requiredParam(params, "tsCode", detail)
+                val startDate = optionalParam(params, "startDate")
+                val endDate = optionalParam(params, "endDate")
+                syncStatementAllReportTypes(type) { reportType ->
+                    incomeStatementSyncService.syncIncomeStatement(
+                        tsCode = tsCode,
+                        startDate = startDate,
+                        endDate = endDate,
+                        reportType = reportType
+                    )
+                }
+            }
+
+            SyncTaskType.BALANCE_SHEET -> {
+                val tsCode = requiredParam(params, "tsCode", detail)
+                val startDate = optionalParam(params, "startDate")
+                val endDate = optionalParam(params, "endDate")
+                balanceSheetSyncService.syncBalanceSheet(
+                    tsCode = tsCode,
+                    startDate = startDate,
+                    endDate = endDate
+                )
+            }
+
+            SyncTaskType.CASHFLOW_STATEMENT -> {
+                val tsCode = requiredParam(params, "tsCode", detail)
+                val startDate = optionalParam(params, "startDate")
+                val endDate = optionalParam(params, "endDate")
+                syncStatementAllReportTypes(type) { reportType ->
+                    cashflowStatementSyncService.syncCashflowStatement(
+                        tsCode = tsCode,
+                        startDate = startDate,
+                        endDate = endDate,
+                        reportType = reportType
+                    )
+                }
+            }
+        }
+    }
+
+    /**
+     * 利润表 / 现金流量表按两种报表口径依次同步（1 合并报表 / 2 单季合并），再合并为一条明细结果。
+     * （资产负债表是时点余额表，不走这里，只同步一次。）
+     *
+     * 上游不传 report_type 时默认只回合并报表，所以两种都必须显式传；两边按 (ts_code, end_date, report_type)
+     * 幂等落库互不覆盖。任意一次失败直接抛出，整条明细记失败，重跑时会重新同步两种口径。
+     */
+    private fun syncStatementAllReportTypes(type: SyncTaskType, sync: (String) -> SyncResult): SyncResult {
+        val results = STATEMENT_REPORT_TYPES.map { reportType ->
+            log.info("报表同步 taskType={} reportType={}", type.name, reportType)
+            sync(reportType)
+        }
+        return results.reduce { acc, item ->
+            SyncResult(
+                total = acc.total + item.total,
+                saved = acc.saved + item.saved,
+                skipped = acc.skipped + item.skipped,
+                batches = acc.batches + item.batches,
+                costMs = acc.costMs + item.costMs
             )
         }
     }
@@ -979,7 +1238,10 @@ class SyncTaskService(
 
     /**
      * 只有任务整体 SUCCESS 才推进水位线；cursor_date 目标值为任务的 data_end_date。
-     * 指标类的 data_end_date 是最后报告期末（不是今天），每日指标是区间止日，公告类是覆盖到的公告日。
+     * 每日指标是区间止日，关键指标是最后报告期末，三张报表是任务窗口的结束日期（endDate，晚于今天已截断）；
+     * 股东户数 / 分红送股：全量（不传日期、按股票逐只）时 data_end_date 记为创建当天，
+     * 按公告日区间更新时 data_end_date 为窗口止日；两种模式 cursorName 都是 ANN_DATE。
+     * 申万行业是一次性全量快照（每次都是整表替换，不依赖水位），走 else 分支直接返回、不写 checkpoint。
      */
     private fun advanceCheckpoint(task: SyncTaskEntity) {
         if (task.advanceCheckpoint != 1) return
@@ -988,7 +1250,9 @@ class SyncTaskService(
             SyncTaskType.STOCK_BASIC.name -> "SNAPSHOT"
             SyncTaskType.PRICE_DAILY.name -> "TRADE_DATE"
             SyncTaskType.FINANCIAL_INDICATOR.name -> "END_DATE"
-            SyncTaskType.SHAREHOLDER_TOTAL.name, SyncTaskType.SHARE_OUT_BONUS.name -> "ANN_DATE"
+            SyncTaskType.INCOME_STATEMENT.name -> "END_DATE"
+            SyncTaskType.SHAREHOLDER_TOTAL.name, SyncTaskType.SHARE_OUT_BONUS.name,
+            SyncTaskType.BALANCE_SHEET.name, SyncTaskType.CASHFLOW_STATEMENT.name -> "ANN_DATE"
             else -> return
         }
         val taskId = task.id ?: return
@@ -1088,6 +1352,10 @@ class SyncTaskService(
             SyncTaskType.FINANCIAL_INDICATOR -> "IND"
             SyncTaskType.SHAREHOLDER_TOTAL -> "HLD"
             SyncTaskType.SHARE_OUT_BONUS -> "DIV"
+            SyncTaskType.INCOME_STATEMENT -> "INC"
+            SyncTaskType.BALANCE_SHEET -> "BAL"
+            SyncTaskType.CASHFLOW_STATEMENT -> "CSF"
+            SyncTaskType.INDUSTRY -> "SWI"
         }
         repeat(TASK_NO_RETRY) {
             val ts = LocalDateTime.now().format(TASK_NO_TIME)
@@ -1115,6 +1383,10 @@ class SyncTaskService(
         }
         return value
     }
+
+    /** 可选参数：缺失或空白返回 null（用于兼容升级前创建、明细里没有时间窗口的旧任务） */
+    private fun optionalParam(params: Map<String, Any?>, name: String): String? =
+        params[name]?.toString()?.trim()?.takeIf { it.isNotEmpty() }
 
     private fun jsonOf(params: Map<String, Any?>): String = objectMapper.writeValueAsString(params)
 
@@ -1185,8 +1457,22 @@ class SyncTaskService(
 
         val TASK_TABLE_NAMES = listOf("sync_task_v2", "sync_task_detail_v2", "sync_checkpoint_v2")
 
+        /**
+         * 整表快照类任务：一次上游调用拉全市场快照、1 条明细 ALL、不接收日期、不推进水位。
+         * 这类任务上游返回 0 行必然是异常（按 FAILED 记），不能当 EMPTY 成功结束。
+         */
+        val FULL_SNAPSHOT_TYPES = setOf(
+            SyncTaskType.STOCK_BASIC,
+            SyncTaskType.INDUSTRY
+        )
+
+        /** 利润表 / 现金流量表同步的两种口径：1 合并报表 / 2 单季合并（资产负债表不区分口径，不走双口径） */
+        val STATEMENT_REPORT_TYPES = listOf("1", "2")
+
         const val DEFAULT_START_DATE = "20150101"
         const val SYNC_MODE_FULL = "FULL"
+        /** 股东户数 / 分红送股传了 startDate/endDate：按公告日逐日展开的区间更新 */
+        const val SYNC_MODE_RANGE = "RANGE"
         const val SCOPE_ALL_VALUE = "ALL"
         const val SCOPE_GLOBAL = "ALL"
 

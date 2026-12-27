@@ -3,8 +3,10 @@ package com.example.StocktKtService.controller.reptilecallv2.query
 import com.example.StocktKtService.common.model.PageResult
 import com.example.StocktKtService.model.reptilecallv2.query.StockBasicItem
 import com.example.StocktKtService.model.reptilecallv2.query.StockChartData
+import com.example.StocktKtService.model.reptilecallv2.query.StockStatementsData
 import com.example.StocktKtService.service.reptilecallv2.query.StockChartService
 import com.example.StocktKtService.service.reptilecallv2.query.StockQueryService
+import com.example.StocktKtService.service.reptilecallv2.query.StockStatementQueryService
 import io.swagger.v3.oas.annotations.Operation
 import io.swagger.v3.oas.annotations.Parameter
 import io.swagger.v3.oas.annotations.tags.Tag
@@ -24,12 +26,13 @@ import org.springframework.web.bind.annotation.RestController
  *
  * 参数用 query 参数（与项目其它接口一致，不是 JSON body）；分页入参/出参复用公共 PageQuery / PageResult。
  */
-@Tag(name = "股票查询-v2", description = "v2 股票只读查询：股票基础信息分页（stock_code_name_v2）与单只股票图表聚合数据，与同步任务接口、同步调用接口分组独立")
+@Tag(name = "股票查询-v2", description = "v2 股票只读查询：股票基础信息分页（stock_code_name_v2）、单只股票图表聚合数据、单只股票财务三大报表历史，与同步任务接口、同步调用接口分组独立")
 @RestController("stockQueryControllerV2")
 @RequestMapping("/api/v2/reptile/stock")
 class StockQueryController(
     private val stockQueryService: StockQueryService,
-    private val stockChartService: StockChartService
+    private val stockChartService: StockChartService,
+    private val stockStatementQueryService: StockStatementQueryService
 ) {
 
     @Operation(
@@ -38,6 +41,13 @@ class StockQueryController(
         description = "按条件分页查询 stock_code_name_v2，按 ts_code 升序返回。" +
             "symbol 按不带后缀的股票代码精确匹配（入参带 '.' 时改按 ts_code 精确匹配，兼容 600519.SH）；" +
             "name / area / industry / actEntType 为包含匹配（LIKE '%值%'，传空串视为不过滤）；" +
+            "行业分类过滤：industryType 为编制行业类型（SW=申万，CSI=中证），" +
+            "只有传了 industryType 才生效——不传时 industryLevel / industryCode 一律忽略（传了也不管）；" +
+            "传了 industryType 后可叠加 industryLevel（L1/L2/L3）与 industryCode（申万 index_code 如 850111.SI，" +
+            "也兼容 industry_code 如 110101，服务端会先换成 index_code）；" +
+            "只传 industryType 表示筛出在该编制体系下有行业归属的股票；" +
+            "目前仅接入 SW（申万，数据在 stock_industry_member_v2），中证（CSI）尚未接入会返回 400；" +
+            "列表每条额外带出该股当前申万一/二/三级行业：swL1Code/swL1Name、swL2Code/swL2Name、swL3Code/swL3Name（LEFT JOIN 成分股表，无归属时不返回该字段）；" +
             "page 从 1 开始默认 1，size 默认 20、范围 1~100；" +
             "响应为通用分页结构：total / page / size / pages / items"
     )
@@ -58,18 +68,44 @@ class StockQueryController(
         @Parameter(description = "实控人企业性质（包含匹配，对应列 act_ent_type）", example = "地方国有企业")
         @RequestParam("actEntType", required = false) actEntType: String?,
 
+        @Parameter(
+            description = "编制行业类型：SW 申万 / CSI 中证（大小写不敏感）；不传则不按行业分类过滤，" +
+                "此时 industryLevel / industryCode 传了也不管（忽略）。当前仅 SW 已接入数据，CSI 返回 400",
+            example = "SW"
+        )
+        @RequestParam("industryType", required = false) industryType: String?,
+
+        @Parameter(
+            description = "行业分类等级：L1 一级 / L2 二级 / L3 三级；仅在传了 industryType 时生效（不传类型时忽略）；" +
+                "传了等级不传代码表示该等级有归属的股票；传其它值返回 400",
+            example = "L3"
+        )
+        @RequestParam("industryLevel", required = false) industryLevel: String?,
+
+        @Parameter(
+            description = "行业分类代码：申万行业指数代码 indexCode（如 850111.SI，推荐），" +
+                "也兼容行业代码 industryCode（如 110101，服务端会按等级反查成 indexCode）；" +
+                "仅在传了 industryType 时生效（不传类型时忽略）；不传等级时匹配任一等级",
+            example = "850111.SI"
+        )
+        @RequestParam("industryCode", required = false) industryCode: String?,
+
         @Parameter(description = "页码，从 1 开始，默认 1", example = "1")
         @RequestParam("page", required = false) page: Int?,
 
         @Parameter(description = "每页条数，默认 20，范围 1~100", example = "20")
         @RequestParam("size", required = false) size: Int?
-    ): PageResult<StockBasicItem> = stockQueryService.list(symbol, name, area, industry, actEntType, page, size)
+    ): PageResult<StockBasicItem> = stockQueryService.list(
+        symbol, name, area, industry, actEntType,
+        industryType, industryLevel, industryCode,
+        page, size
+    )
 
     @Operation(
         summary = "查询单只股票图表聚合数据（v2）",
         operationId = "getStockChartV2",
         description = "按股票代码一次返回四块数据，前端用 priceSeries 作基准 X 轴直接喂 ECharts：" +
-            "priceSeries（stock_price_daily_v2 每日收盘价，不复权，也可作为副轴指标数据源）、" +
+            "priceSeries（stock_price_daily_v2 全部每日指标字段：收盘价、换手率、自由流通换手率、量比、PE/PB/PS、股息率、股本、市值等，不复权）、" +
             "dividends（stock_share_out_bonus_v2 仅 div_proc='实施'，按除权除息日筛区间）、" +
             "shareholders（stock_shareholder_total_v2 股东户数，按报告期末筛区间）、" +
             "indicators（stock_financial_indicator_v2 关键指标，只返回 metrics 指定的列）。" +
@@ -106,4 +142,28 @@ class StockQueryController(
         )
         @RequestParam("indicatorDateType", required = false) indicatorDateType: String?
     ): StockChartData = stockChartService.chart(tsCode, startDate, endDate, metrics, indicatorDateType)
+
+    @Operation(
+        summary = "查询单只股票财务三大报表历史数据（v2）",
+        operationId = "getStockStatementsV2",
+        description = "按股票代码一次返回三张报表的历史数据：incomeStatements（利润表 stock_income_statement_v2）、" +
+            "balanceSheets（资产负债表 stock_balance_sheet_v2）、cashflowStatements（现金流量表 stock_cashflow_statement_v2）。" +
+            "三张表统一按**报告期末 end_date** 筛区间（不是公告日），每个列表按 end_date、report_type 升序。" +
+            "日期支持 yyyy-MM-dd / yyyyMMdd；startDate 不传默认 2015-01-01，endDate 不传默认今天；startDate 晚于 endDate 返回 400。" +
+            "股票代码支持不带后缀或带后缀（600519 / 600519.SH，大小写不敏感），同时返回 basic 基础信息。" +
+            "行数据为整行键值对：key 是 tushare 原生 snake_case 字段名，日期列（ann_date / f_ann_date / end_date）为 yyyy-MM-dd 字符串，" +
+            "数值列保持数字，已剔除 id / created_at / updated_at。" +
+            "同一报告期可能有 report_type=1（合并报表）与 report_type=2（单季合并）两行，由调用方按需取用。"
+    )
+    @GetMapping("/statements")
+    fun statements(
+        @Parameter(description = "股票代码，支持不带后缀或带后缀（600519 / 600519.SH，大小写不敏感）", example = "600519.SH")
+        @RequestParam("tsCode", required = false) tsCode: String?,
+
+        @Parameter(description = "起始日期（按报告期末 end_date 筛）：yyyy-MM-dd 或 yyyyMMdd；不传默认 2015-01-01", example = "2015-01-01")
+        @RequestParam("startDate", required = false) startDate: String?,
+
+        @Parameter(description = "结束日期（按报告期末 end_date 筛）：yyyy-MM-dd 或 yyyyMMdd；不传默认今天", example = "2026-12-26")
+        @RequestParam("endDate", required = false) endDate: String?
+    ): StockStatementsData = stockStatementQueryService.statements(tsCode, startDate, endDate)
 }

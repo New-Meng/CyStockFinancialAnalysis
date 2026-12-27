@@ -1,5 +1,6 @@
 package com.example.StocktKtService.model.reptilecallv2.query
 
+import com.fasterxml.jackson.annotation.JsonInclude
 import com.fasterxml.jackson.annotation.JsonProperty
 import io.swagger.v3.oas.annotations.media.Schema
 
@@ -9,6 +10,9 @@ import io.swagger.v3.oas.annotations.media.Schema
  * 字段与 tushare stock_basic 的 17 个原生字段一一对应，不做转换；
  * 上市/退市日期保持接口原始的 YYYYMMDD 字符串（表列也是 VARCHAR(8)）。
  * 分页外壳复用公共的 PageResult，不在此重复定义 total/page/size/pages。
+ *
+ * 另附 6 个申万一/二/三级行业字段（swL1Code / swL1Name / ...）：仅股票列表查询 LEFT JOIN
+ * stock_industry_member_v2 带出，非列表场景（图表/报表 basic 块）为空时不序列化（NON_NULL）。
  */
 @Schema(description = "股票基础信息（v2）")
 data class StockBasicItem(
@@ -63,7 +67,33 @@ data class StockBasicItem(
     val actName: String? = null,
 
     @get:Schema(description = "实控人企业性质（列 act_ent_type）", example = "地方国有企业")
-    val actEntType: String? = null
+    val actEntType: String? = null,
+
+    // 以下 6 个申万行业字段仅股票列表查询（stock/list）通过 LEFT JOIN stock_industry_member_v2 带出；
+    // 图表 / 报表接口的 basic 块不查申万归属，这里为 null 时用 NON_NULL 直接不输出，避免误读为「该股无申万行业」
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万一级行业指数代码（当前归属，如 801010.SI；列表接口关联成分股表带出，无归属时不返回）", example = "801010.SI")
+    val swL1Code: String? = null,
+
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万一级行业名称", example = "农林牧渔")
+    val swL1Name: String? = null,
+
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万二级行业指数代码（如 801016.SI）", example = "801016.SI")
+    val swL2Code: String? = null,
+
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万二级行业名称", example = "种植业")
+    val swL2Name: String? = null,
+
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万三级行业指数代码（如 850111.SI）", example = "850111.SI")
+    val swL3Code: String? = null,
+
+    @get:JsonInclude(JsonInclude.Include.NON_NULL)
+    @get:Schema(description = "申万三级行业名称", example = "种子")
+    val swL3Name: String? = null
 ) {
     companion object {
         /** 实体 → 出参的统一转换，股票列表接口与图表接口的 basic 块共用，避免两处字段映射不一致 */
@@ -85,7 +115,13 @@ data class StockBasicItem(
                 delistDate = entity.delistDate,
                 isHs = entity.isHs,
                 actName = entity.actName,
-                actEntType = entity.actEntType
+                actEntType = entity.actEntType,
+                swL1Code = entity.swL1Code,
+                swL1Name = entity.swL1Name,
+                swL2Code = entity.swL2Code,
+                swL2Name = entity.swL2Name,
+                swL3Code = entity.swL3Code,
+                swL3Name = entity.swL3Name
             )
     }
 }
@@ -138,8 +174,14 @@ data class StockPricePoint(
     @get:Schema(description = "换手率（%）", example = "0.35")
     val turnoverRate: java.math.BigDecimal? = null,
 
+    @get:Schema(description = "换手率（%，自由流通股：成交量 / 自由流通股数）", example = "0.82")
+    val turnoverRateF: java.math.BigDecimal? = null,
+
     @get:Schema(description = "量比（VOL/MA）", example = "1.02")
     val volumeRatio: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "市盈率（总市值 / 净利润，最新年报；亏损为 null）", example = "23.1")
+    val pe: java.math.BigDecimal? = null,
 
     @get:Schema(description = "市盈率 TTM（亏损为 null）", example = "22.5")
     val peTtm: java.math.BigDecimal? = null,
@@ -147,11 +189,26 @@ data class StockPricePoint(
     @get:Schema(description = "市净率", example = "8.1")
     val pb: java.math.BigDecimal? = null,
 
+    @get:Schema(description = "市销率（总市值 / 营业收入，最新年报）", example = "5.2")
+    val ps: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "市销率 TTM", example = "5.0")
+    val psTtm: java.math.BigDecimal? = null,
+
     @get:Schema(description = "股息率（%，除息日在去年期间的派现）", example = "3.1")
     val dvRatio: java.math.BigDecimal? = null,
 
     @get:Schema(description = "股息率 TTM（%）", example = "3.1")
     val dvTtm: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "总股本（万股）", example = "125619.78")
+    val totalShare: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "流通股本（万股）", example = "125619.78")
+    val floatShare: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "自由流通股本（万股）", example = "80000.00")
+    val freeShare: java.math.BigDecimal? = null,
 
     @get:Schema(description = "总市值（万元）", example = "182000000")
     val totalMv: java.math.BigDecimal? = null,
@@ -271,4 +328,34 @@ data class StockChartData(
 
     @get:Schema(description = "财务关键指标（按报告期末筛区间并升序）")
     val indicators: List<StockIndicatorPoint>
+)
+
+/**
+ * 单只股票财务三大报表历史数据（GET /api/v2/reptile/stock/statements）。
+ *
+ * 三张表都按报告期末 end_date 筛选 [startDate, endDate] 闭区间（不是公告日），每个列表内按
+ * end_date 升序、report_type 升序。行数据为整行 Map：key 是 tushare 原生 snake_case 字段名
+ * （与上游报文、表列名一致），日期列（ann_date / f_ann_date / end_date）统一为 yyyy-MM-dd 字符串，
+ * 数值列保持 JSON 数字；已剔除 id / created_at / updated_at 三个内部列。
+ * 同一报告期可能同时存在 report_type=1（合并报表）与 report_type=2（单季合并），由前端按需取用。
+ */
+@Schema(description = "单只股票财务三大报表历史数据（v2）")
+data class StockStatementsData(
+    @get:Schema(description = "股票基础信息")
+    val basic: StockBasicItem,
+
+    @get:Schema(description = "生效的查询起始日期（yyyy-MM-dd）：入参为空时默认 2015-01-01", example = "2015-01-01")
+    val startDate: String,
+
+    @get:Schema(description = "生效的查询结束日期（yyyy-MM-dd）：入参为空时默认今天", example = "2026-12-26")
+    val endDate: String,
+
+    @get:Schema(description = "利润表历史（stock_income_statement_v2，按报告期末筛区间并升序）")
+    val incomeStatements: List<Map<String, Any?>>,
+
+    @get:Schema(description = "资产负债表历史（stock_balance_sheet_v2，按报告期末筛区间并升序）")
+    val balanceSheets: List<Map<String, Any?>>,
+
+    @get:Schema(description = "现金流量表历史（stock_cashflow_statement_v2，按报告期末筛区间并升序）")
+    val cashflowStatements: List<Map<String, Any?>>
 )

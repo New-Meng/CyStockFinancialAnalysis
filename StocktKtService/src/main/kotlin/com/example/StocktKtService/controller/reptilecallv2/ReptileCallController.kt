@@ -1,6 +1,10 @@
 package com.example.StocktKtService.controller.reptilecallv2
 
 import com.example.StocktKtService.model.reptilecall.SyncResult
+import com.example.StocktKtService.service.reptilecallv2.BalanceSheetSyncService
+import com.example.StocktKtService.service.reptilecallv2.CashflowStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.IncomeStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.IndustrySyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
@@ -16,7 +20,7 @@ import org.springframework.web.bind.annotation.RestController
 
 /**
  * 爬虫服务调用入口 **v2**：同步股票基础信息、关键指标（单期 / 单股）、
- * 每日指标、历史股东户数、分红送股。
+ * 每日指标、历史股东户数、分红送股、三张财务报表（利润表 / 资产负债表 / 现金流量表）。
  *
  * 为什么单开一个包而不是在 v1 的 controller 里加个 /v2/xxx 的路径：
  * v2 的字段口径与 v1 不兼容（tushare 原生字段 vs 同花顺汇总后的 code/type/bourse），
@@ -37,7 +41,11 @@ class ReptileCallController(
     private val stockIndicatorSyncService: StockIndicatorSyncService,
     private val stockPriceSyncService: StockPriceSyncService,
     private val shareholderTotalSyncService: ShareholderTotalSyncService,
-    private val shareOutBonusSyncService: ShareOutBonusSyncService
+    private val shareOutBonusSyncService: ShareOutBonusSyncService,
+    private val incomeStatementSyncService: IncomeStatementSyncService,
+    private val balanceSheetSyncService: BalanceSheetSyncService,
+    private val cashflowStatementSyncService: CashflowStatementSyncService,
+    private val industrySyncService: IndustrySyncService
 ) {
 
     /**
@@ -285,4 +293,181 @@ class ReptileCallController(
     ): SyncResult = shareOutBonusSyncService.syncShareOutBonus(
         tsCode, annDate, recordDate, exDate, impAnnDate, divProc
     )
+
+    /**
+     * 同步利润表（v2）到 stock_income_statement_v2。
+     *
+     * 入参与 Python 侧 `GET /api/v2/stocks/get-income-statement` 对齐（字段名不改，日期 YYYYMMDD）：
+     * - tsCode 必填（上游只支持按单只股票查询）
+     * - period / startDate / endDate 都是**报告期**口径（不是公告日），可组合使用
+     * - startDate 不传（或空白）默认 20150101，与每日指标 / 关键指标的窗口默认口径一致
+     * - reportType 1 合并报表（累计）/ 2 单季合并，不传按上游默认（1）
+     *
+     * 幂等键 (ts_code, end_date, report_type)：同一报告期同时存在 1 和 2 两种口径，互不覆盖。
+     * 单股全历史一般几十到一百多行，远低于上游 10000 行上限，同步返回结果最直观。
+     */
+    @Operation(
+        summary = "同步利润表（v2，单只股票）",
+        operationId = "syncIncomeStatementV2",
+        description = "调用 Python 服务 /api/v2/stocks/get-income-statement（tushare income_vip），" +
+            "按 (ts_code, end_date, report_type) 幂等写入 stock_income_statement_v2，返回同步统计。" +
+            "tsCode 必填（上游只支持单只股票）；period 指定单个报告期，" +
+            "startDate / endDate 是**报告期**区间（与资产负债表 / 现金流量表的公告日区间口径不同）；" +
+            "startDate 不传默认 20150101。reportType：1 合并报表（累计）/ 2 单季合并，不传按上游默认 1。" +
+            "接口返回的科目原样落库（单位元，非本行业科目为 NULL）；" +
+            "skipped 包含缺 ts_code / end_date 的脏行，以及同一 (股票, 报告期, 报表类型) 的重复行" +
+            "（上游会给 update_flag=1/0 两条，优先保留更新版）"
+    )
+    @PostMapping("/sync-income-statement")
+    fun syncIncomeStatement(
+        @Parameter(description = "TS 代码，如 600519.SH（必填，后缀必须大写）", example = "600519.SH")
+        @RequestParam("tsCode") tsCode: String,
+
+        @Parameter(description = "指定单个报告期，格式 YYYYMMDD；如 20260930 表示三季报", example = "20260930")
+        @RequestParam("period", required = false) period: String?,
+
+        @Parameter(description = "报告期起，格式 YYYYMMDD；不传默认 20150101（注意：利润表按报告期筛，不是公告日）", example = "20150101")
+        @RequestParam("startDate", required = false) startDate: String?,
+
+        @Parameter(description = "报告期止，格式 YYYYMMDD（注意：利润表按报告期筛，不是公告日）", example = "20260930")
+        @RequestParam("endDate", required = false) endDate: String?,
+
+        @Parameter(description = "报表类型：1 合并报表（累计）/ 2 单季合并；不传按上游默认 1", example = "1")
+        @RequestParam("reportType", required = false) reportType: String?
+    ): SyncResult = incomeStatementSyncService.syncIncomeStatement(
+        tsCode, period, startDate.orDefaultStartDate(), endDate, reportType
+    )
+
+    /**
+     * 同步资产负债表（v2）到 stock_balance_sheet_v2。
+     *
+     * 入参与 Python 侧 `GET /api/v2/stocks/get-balance-sheet` 对齐（字段名不改，日期 YYYYMMDD）：
+     * - tsCode 必填
+     * - period 是单个报告期；startDate / endDate 是**公告日**区间（与利润表不同）
+     * - startDate 不传（或空白）默认 20150101
+     * - reportType 1 合并报表 / 2 单季合并，不传按上游默认（1）
+     */
+    @Operation(
+        summary = "同步资产负债表（v2，单只股票）",
+        operationId = "syncBalanceSheetV2",
+        description = "调用 Python 服务 /api/v2/stocks/get-balance-sheet（tushare balancesheet_vip），" +
+            "按 (ts_code, end_date, report_type) 幂等写入 stock_balance_sheet_v2，返回同步统计。" +
+            "tsCode 必填（上游只支持单只股票）；period 指定单个报告期，" +
+            "startDate / endDate 是**公告日**区间（注意与利润表的报告期区间口径不同）；" +
+            "startDate 不传默认 20150101。" +
+            "reportType：1 合并报表 / 2 单季合并，不传按上游默认 1。" +
+            "接口返回的科目原样落库（单位元，非本行业科目为 NULL）；" +
+            "skipped 包含缺 ts_code / end_date 的脏行，以及同一 (股票, 报告期, 报表类型) 的重复行" +
+            "（优先保留 update_flag=1 的更新版）"
+    )
+    @PostMapping("/sync-balance-sheet")
+    fun syncBalanceSheet(
+        @Parameter(description = "TS 代码，如 600519.SH（必填，后缀必须大写）", example = "600519.SH")
+        @RequestParam("tsCode") tsCode: String,
+
+        @Parameter(description = "指定单个报告期，格式 YYYYMMDD；如 20260930 表示三季报", example = "20260930")
+        @RequestParam("period", required = false) period: String?,
+
+        @Parameter(description = "公告开始日期，格式 YYYYMMDD；不传默认 20150101（资产负债表按公告日筛）", example = "20150101")
+        @RequestParam("startDate", required = false) startDate: String?,
+
+        @Parameter(description = "公告结束日期，格式 YYYYMMDD（资产负债表按公告日筛）", example = "20261231")
+        @RequestParam("endDate", required = false) endDate: String?,
+
+        @Parameter(description = "报表类型：1 合并报表 / 2 单季合并；不传按上游默认 1", example = "1")
+        @RequestParam("reportType", required = false) reportType: String?
+    ): SyncResult = balanceSheetSyncService.syncBalanceSheet(
+        tsCode, period, startDate.orDefaultStartDate(), endDate, reportType
+    )
+
+    /**
+     * 同步现金流量表（v2）到 stock_cashflow_statement_v2。
+     *
+     * 入参与 Python 侧 `GET /api/v2/stocks/get-cashflow-statement` 对齐（字段名不改，日期 YYYYMMDD）：
+     * - tsCode 必填
+     * - period 是单个报告期；startDate / endDate 是**公告日**区间（与利润表不同）
+     * - startDate 不传（或空白）默认 20150101
+     * - reportType 1 合并报表 / 2 单季合并，不传按上游默认（1）
+     */
+    @Operation(
+        summary = "同步现金流量表（v2，单只股票）",
+        operationId = "syncCashflowStatementV2",
+        description = "调用 Python 服务 /api/v2/stocks/get-cashflow-statement（tushare cashflow_vip），" +
+            "按 (ts_code, end_date, report_type) 幂等写入 stock_cashflow_statement_v2，返回同步统计。" +
+            "tsCode 必填（上游只支持单只股票）；period 指定单个报告期，" +
+            "startDate / endDate 是**公告日**区间（注意与利润表的报告期区间口径不同）；" +
+            "startDate 不传默认 20150101。" +
+            "reportType：1 合并报表（累计）/ 2 单季合并，不传按上游默认 1。" +
+            "接口返回的科目原样落库（单位元，非本行业科目为 NULL）；" +
+            "skipped 包含缺 ts_code / end_date 的脏行，以及同一 (股票, 报告期, 报表类型) 的重复行" +
+            "（优先保留 update_flag=1 的更新版）"
+    )
+    @PostMapping("/sync-cashflow-statement")
+    fun syncCashflowStatement(
+        @Parameter(description = "TS 代码，如 600519.SH（必填，后缀必须大写）", example = "600519.SH")
+        @RequestParam("tsCode") tsCode: String,
+
+        @Parameter(description = "指定单个报告期，格式 YYYYMMDD；如 20260930 表示三季报", example = "20260930")
+        @RequestParam("period", required = false) period: String?,
+
+        @Parameter(description = "公告开始日期，格式 YYYYMMDD；不传默认 20150101（现金流量表按公告日筛）", example = "20150101")
+        @RequestParam("startDate", required = false) startDate: String?,
+
+        @Parameter(description = "公告结束日期，格式 YYYYMMDD（现金流量表按公告日筛）", example = "20261231")
+        @RequestParam("endDate", required = false) endDate: String?,
+
+        @Parameter(description = "报表类型：1 合并报表 / 2 单季合并；不传按上游默认 1", example = "1")
+        @RequestParam("reportType", required = false) reportType: String?
+    ): SyncResult = cashflowStatementSyncService.syncCashflowStatement(
+        tsCode, period, startDate.orDefaultStartDate(), endDate, reportType
+    )
+
+    /**
+     * 全量同步申万行业分类（v2）到 stock_industry_classify_v2。
+     *
+     * 入参与 Python 侧 `GET /api/v2/stocks/get-industry-classify` 对齐：无必填入参，本接口不开放过滤，
+     * 固定一次拉整棵分类树（L1/L2/L3 约 300~400 个节点）。
+     * 写入是同一事务内整表替换（DELETE + 批量 INSERT），重复调用不会堆重复行；
+     * 上游 truncated=true 时直接报错且不动原表。
+     */
+    @Operation(
+        summary = "全量同步申万行业分类（v2）",
+        operationId = "syncIndustryClassifyV2",
+        description = "调用 Python 服务 /api/v2/stocks/get-industry-classify（tushare index_classify）" +
+            "拉取全量申万行业分类树（一级 / 二级 / 三级节点），整表替换写入 stock_industry_classify_v2，返回同步统计。" +
+            "接口返回字段原样落库（index_code / industry_name / level / industry_code / is_pub / parent_code）；" +
+            "skipped 为缺 index_code / industry_name / level 的脏记录与同批重复 index_code。" +
+            "整表替换：本次快照外的旧节点会被清掉；上游返回空列表或 truncated=true 时不改表"
+    )
+    @PostMapping("/sync-industry-classify")
+    fun syncIndustryClassify(): SyncResult = industrySyncService.syncIndustryClassify()
+
+    /**
+     * 全量同步申万行业成分股（v2，当前最新归属）到 stock_industry_member_v2。
+     *
+     * 固定传 is_new=Y：只拉当前最新归属（约 5500 行，低于上游单次上限 10000，一次拉完，不需要水位）。
+     * 写入是同一事务内整表替换（DELETE + 批量 INSERT）：旧归属（股票调出/换行业）会被清掉；
+     * 上游 truncated=true 时直接报错且不动原表。
+     */
+    @Operation(
+        summary = "全量同步申万行业成分股（v2）",
+        operationId = "syncIndustryMemberV2",
+        description = "调用 Python 服务 /api/v2/stocks/get-industry-member（tushare index_member_all，固定 is_new=Y）" +
+            "拉取当前最新申万行业归属（约 5500 只股票，一行 = 一只股票的一/二/三级行业归属），" +
+            "整表替换写入 stock_industry_member_v2，返回同步统计。" +
+            "接口返回字段原样落库（l1/l2/l3 的 code 与 name、ts_code、name、in_date、out_date、is_new）；" +
+            "skipped 为缺 ts_code 的脏记录与 (ts_code, l3_code, in_date) 重复行。" +
+            "只同步当前成分（is_new=Y）：全量历史归属可能超过上游单次 10000 行上限，不在此接口范围；" +
+            "上游返回空列表或 truncated=true 时不改表"
+    )
+    @PostMapping("/sync-industry-member")
+    fun syncIndustryMember(): SyncResult = industrySyncService.syncIndustryMember()
+
+    /** 三大报表单次同步的 startDate 默认值：不传或空白按 2015-01-01 起（与每日指标 / 关键指标窗口默认口径一致） */
+    private fun String?.orDefaultStartDate(): String =
+        this?.trim()?.takeIf { it.isNotEmpty() } ?: DEFAULT_START_DATE
+
+    private companion object {
+        const val DEFAULT_START_DATE = "20150101"
+    }
 }

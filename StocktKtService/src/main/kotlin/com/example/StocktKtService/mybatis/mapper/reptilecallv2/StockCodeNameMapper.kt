@@ -55,12 +55,15 @@ interface StockCodeNameMapper {
     /**
      * 按条件统计股票条数（与 [selectPage] 共用 XML 里的 StockBasicFilter 片段，保证总数与列表同口径）。
      *
-     * @param symbol     代码（不带后缀，精确匹配 symbol）；与 tsCode 二选一，由调用方按入参含不含 '.' 决定
-     * @param tsCode     TS 代码（带后缀，精确匹配 ts_code）
-     * @param name       股票名称（模糊）
-     * @param area       地区（模糊）
-     * @param industry   行业（模糊）
-     * @param actEntType 实控人企业性质（模糊，列 act_ent_type）
+     * @param symbol        代码（不带后缀，精确匹配 symbol）；与 tsCode 二选一，由调用方按入参含不含 '.' 决定
+     * @param tsCode        TS 代码（带后缀，精确匹配 ts_code）
+     * @param name          股票名称（模糊）
+     * @param area          地区（模糊）
+     * @param industry      行业（模糊）
+     * @param actEntType    实控人企业性质（模糊，列 act_ent_type）
+     * @param industryType  行业分类编制类型：仅传 SW（申万）时生效（Service 已校验，空 = 不按行业分类过滤）
+     * @param industryLevel 行业分类等级 L1 / L2 / L3（仅在 industryType 非空时参与过滤；空 = 不限等级）
+     * @param industryCode  行业分类代码，已由 Service 归一化为申万 index_code（空 = 不限代码）
      */
     fun countByFilter(
         @Param("symbol") symbol: String?,
@@ -68,12 +71,18 @@ interface StockCodeNameMapper {
         @Param("name") name: String?,
         @Param("area") area: String?,
         @Param("industry") industry: String?,
-        @Param("actEntType") actEntType: String?
+        @Param("actEntType") actEntType: String?,
+        @Param("industryType") industryType: String?,
+        @Param("industryLevel") industryLevel: String?,
+        @Param("industryCode") industryCode: String?
     ): Long
 
     /**
      * 按条件分页查询股票基础信息，按 ts_code 升序（分页顺序稳定）。
      * 条件语义与 [countByFilter] 完全一致；offset 为 LIMIT 偏移量（已由 PageQuery 校验不溢出）。
+     *
+     * 结果额外 LEFT JOIN stock_industry_member_v2 带出当前申万一/二/三级行业（swL1Code/swL1Name 等 6 个字段），
+     * 无申万归属时为 null；返回实体中其它查询不会填充这几个字段。
      */
     fun selectPage(
         @Param("symbol") symbol: String?,
@@ -82,6 +91,9 @@ interface StockCodeNameMapper {
         @Param("area") area: String?,
         @Param("industry") industry: String?,
         @Param("actEntType") actEntType: String?,
+        @Param("industryType") industryType: String?,
+        @Param("industryLevel") industryLevel: String?,
+        @Param("industryCode") industryCode: String?,
         @Param("offset") offset: Int,
         @Param("limit") limit: Int
     ): List<StockCodeNameEntity>

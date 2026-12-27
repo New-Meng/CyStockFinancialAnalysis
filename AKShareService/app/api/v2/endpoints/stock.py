@@ -5,6 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from app.api.deps import get_stock_service_v2
 from app.core.response import success_response
 from app.schemas.v2.stock import (
+    BalanceSheetResponse,
+    CashflowResponse,
+    DailyPriceResponse,
+    IncomeStatementResponse,
+    IndustryClassifyResponse,
+    IndustryMemberResponse,
     ShareOutBonusResponse,
     ShareholderTotalResponse,
     StockIndicatorResponse,
@@ -329,6 +335,84 @@ def get_stock_price_v2(
     )
 
 
+# 获取历史日线（tushare daily）
+@router.get(
+    "/get-stock-daily",
+    response_model=DailyPriceResponse,
+    response_model_exclude_none=True,
+    summary="获取历史日线（开高低收 / 成交量额）",
+    description=(
+        "获取历史日线（tushare daily），一行 = 一只股票的一个交易日。\n\n"
+        "与 `/get-stock-price`（daily_basic 每日指标）的区别：本接口是开高低收与成交量额，"
+        "不含 PE/PB/换手率/市值等估值指标。\n\n"
+        "参数组合：\n"
+        "- `ts_code` + `start_date` / `end_date`：单只股票的一段历史日线（最常用）\n"
+        "- `trade_date`：某个交易日的全市场日线；非交易日返回空列表（不报错）\n"
+        "- `ts_code` 不传日期：该股最近若干个交易日\n"
+        "- 全部不传：上游默认返回最近交易日全市场\n\n"
+        "返回字段（tushare 原始单位，不做换算）：\n"
+        "- `open` / `high` / `low` / `close`：开盘价 / 最高价 / 最低价 / 收盘价（元）\n"
+        "- `pre_close`：昨收价【除权价】；`change`：涨跌额；`pct_chg`：涨跌幅（%），"
+        "基于除权后的昨收计算\n"
+        "- `vol`：成交量（手，不包含盘后成交量）；`amount`：成交额（千元，不包含盘后成交额）\n"
+        "- `ah_vol`：盘后成交量（手）；`ah_amount`：盘后成交额（千元）。"
+        "tushare 默认不返回这两个字段，本接口已通过 `fields` 显式请求\n\n"
+        "⚠️ tushare 单次最多返回 6000 行，超过会被截断；响应里的 `truncated=true` "
+        "表示已触及上限，应缩小日期区间后分批取。"
+    ),
+    response_description="返回标准化的历史日线响应体。",
+)
+def get_stock_daily_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    ts_code: Annotated[
+        str | None,
+        Query(
+            description="TS 股票代码，如 `600519.SH`。",
+            examples=["600519.SH"],
+        ),
+    ] = None,
+    trade_date: Annotated[
+        str | None,
+        Query(description="交易日期（YYYYMMDD），如 `20261209`。", examples=["20261209"]),
+    ] = None,
+    start_date: Annotated[
+        str | None,
+        Query(
+            description="开始日期（YYYYMMDD）。与 `end_date` 配合查区间。",
+            examples=["20260101"],
+        ),
+    ] = None,
+    end_date: Annotated[
+        str | None,
+        Query(
+            description="结束日期（YYYYMMDD）。与 `start_date` 配合查区间。",
+            examples=["20261231"],
+        ),
+    ] = None,
+) -> DailyPriceResponse:
+    # 路由层只负责参数接收与异常转换，取数逻辑在 service 层。
+    try:
+        data = service.get_stock_daily(
+            ts_code=ts_code,
+            trade_date=trade_date,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except InvalidQueryError as exc:
+        # 日期区间颠倒，属于参数错误
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return DailyPriceResponse(
+        **success_response(data=data.model_dump(), msg="获取历史日线成功")
+    )
+
+
 # 获取历史股东人数（tushare stk_holdernumber）
 @router.get(
     "/get-shareholder-total",
@@ -410,4 +494,441 @@ def get_shareholder_total_v2(
 
     return ShareholderTotalResponse(
         **success_response(data=data.model_dump(), msg="获取股东户数成功")
+    )
+
+
+# 获取利润表（tushare income_vip）
+@router.get(
+    "/get-income-statement",
+    response_model=IncomeStatementResponse,
+    # 大量科目在具体公司/行业下为空，全量输出会带一堆恒为 null 的键
+    response_model_exclude_none=True,
+    summary="获取利润表（单只股票）",
+    description=(
+        "获取上市公司利润表（tushare income_vip），"
+        "一行 = 一只股票一个报告期的一种报表类型。\n\n"
+        "**只支持按单只股票查询**：`ts_code` 必填（tushare 该接口文档也是 Y）。\n\n"
+        "参数说明：\n"
+        "- `ts_code`：TS 股票代码，如 `600519.SH`\n"
+        "- `period`：报告期（每个季度最后一天的日期，如 `20171231` 表示年报、"
+        "`20250930` 表示三季报）\n"
+        "- `start_date` / `end_date`：**报告期**开始/结束日期区间（YYYYMMDD），不是公告日\n"
+        "- `report_type`：报表类型，只支持以下两种；不传时按 tushare 默认（1）\n"
+        "  - `1`：合并报表 —— 累计口径（一季度=Q1，中报=Q1+Q2，年报=全年）\n"
+        "  - `2`：单季合并 —— 单季口径（只含本季度）\n\n"
+        "⚠️ 容易混淆的是两个 `end_date`：\n"
+        "- 入参 `end_date`：**报告期**区间的结束日期\n"
+        "- 返回字段 `end_date`：报告期（如 `20260930` 表示三季报）\n\n"
+        "返回字段（tushare 原生英文名），常用科目：\n"
+        "- 表头：`ts_code` / `ann_date` / `f_ann_date` / `end_date` 报告期 / "
+        "`report_type` / `comp_type` 公司类型 / `end_type` 报告期类型\n"
+        "- 每股：`basic_eps` 基本每股收益，`diluted_eps` 稀释每股收益\n"
+        "- 收入：`total_revenue` 营业总收入，`revenue` 营业收入\n"
+        "- 成本费用：`total_cogs` 营业总成本，`oper_cost` 营业成本，`sell_exp` 销售费用，"
+        "`admin_exp` 管理费用，`fin_exp` 财务费用，`rd_exp` 研发费用\n"
+        "- 利润：`operate_profit` 营业利润，`total_profit` 利润总额，`income_tax` 所得税费用，"
+        "`n_income` 净利润（含少数股东损益），`n_income_attr_p` 归母净利润\n"
+        "- 其他：`ebit` / `ebitda`，`update_flag` 更新标识（1 最新 / 0 修正前）\n\n"
+        "文档标 N 的 10 个字段（如 `oth_income` 其他收益、`credit_impa_loss` 信用减值损失）"
+        "默认不返回，字段定义保留但通常为 null。\n\n"
+        "⚠️ `truncated=true` 表示返回行数触及单次上限 10000，应缩小公告日区间后分批取。\n\n"
+        "查不到数据时返回空列表，不视为错误。"
+    ),
+    response_description="返回标准化的利润表响应体。",
+)
+def get_income_statement_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    ts_code: Annotated[
+        str,
+        Query(
+            description="TS 股票代码（必填），如 `600519.SH`。",
+            examples=["600519.SH"],
+        ),
+    ],
+    period: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报告期（每个季度最后一天的日期），如 `20171231` 表示年报、"
+                "`20250930` 表示三季报。"
+            ),
+            examples=["20250930"],
+        ),
+    ] = None,
+    start_date: Annotated[
+        str | None,
+        Query(
+            description="报告期开始日期（YYYYMMDD）。注意是报告期，不是公告日。",
+            examples=["20260101"],
+        ),
+    ] = None,
+    end_date: Annotated[
+        str | None,
+        Query(
+            description="报告期结束日期（YYYYMMDD）。注意是报告期，不是公告日。",
+            examples=["20261231"],
+        ),
+    ] = None,
+    report_type: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报表类型：`1` 合并报表（累计口径，tushare 默认）/ `2` 单季合并（单季口径）。"
+                "只支持 1 和 2。"
+            ),
+            examples=["1"],
+        ),
+    ] = None,
+) -> IncomeStatementResponse:
+    # 路由层只负责参数接收与异常转换，取数逻辑在 service 层。
+    try:
+        data = service.get_income_statement(
+            ts_code=ts_code,
+            period=period,
+            start_date=start_date,
+            end_date=end_date,
+            report_type=report_type,
+        )
+    except InvalidQueryError as exc:
+        # ts_code 为空 / 日期区间颠倒 / report_type 非法，属于参数错误
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return IncomeStatementResponse(
+        **success_response(data=data.model_dump(), msg="获取利润表成功")
+    )
+
+
+# 获取资产负债表（tushare balancesheet_vip）
+@router.get(
+    "/get-balance-sheet",
+    response_model=BalanceSheetResponse,
+    # 大量科目在具体公司/行业下为空，全量输出会带一堆恒为 null 的键
+    response_model_exclude_none=True,
+    summary="获取资产负债表（单只股票）",
+    description=(
+        "获取上市公司资产负债表（tushare balancesheet_vip），"
+        "一行 = 一只股票一个报告期的一种报表类型。\n\n"
+        "**只支持按单只股票查询**：`ts_code` 必填（tushare 该接口文档也是 Y）。\n\n"
+        "参数说明：\n"
+        "- `ts_code`：TS 股票代码，如 `600519.SH`\n"
+        "- `period`：报告期（每个季度最后一天的日期，如 `20171231` 表示年报、"
+        "`20170630` 表示半年报、`20170930` 表示三季报）\n"
+        "- `start_date` / `end_date`：**公告日**开始/结束日期区间（YYYYMMDD）\n"
+        "- `report_type`：报表类型，只支持以下两种；不传时按 tushare 默认（1）\n"
+        "  - `1`：合并报表\n"
+        "  - `2`：单季合并\n\n"
+        "返回字段（tushare 原生英文名），常用科目：\n"
+        "- 表头：`ts_code` / `ann_date` / `f_ann_date` / `end_date` 报告期 / "
+        "`report_type` / `comp_type` 公司类型 / `end_type` 报告期类型\n"
+        "- 资产：`total_assets` 资产总计，`total_cur_assets` 流动资产合计，"
+        "`total_nca` 非流动资产合计，`money_cap` 货币资金，`accounts_receiv` 应收账款，"
+        "`inventories` 存货，`fix_assets` 固定资产，`goodwill` 商誉\n"
+        "- 负债：`total_liab` 负债合计，`total_cur_liab` 流动负债合计，`total_ncl` 非流动负债合计，"
+        "`st_borr` 短期借款，`lt_borr` 长期借款，`acct_payable` 应付账款\n"
+        "- 权益：`total_hldr_eqy_exc_min_int` 股东权益合计(不含少数股东权益)，"
+        "`total_hldr_eqy_inc_min_int` 股东权益合计(含少数股东权益)，"
+        "`minority_int` 少数股东权益，`total_liab_hldr_eqy` 负债及股东权益总计\n"
+        "- 其他：`update_flag` 更新标识（1 最新 / 0 修正前）\n\n"
+        "文档标 N 的 6 个字段（如 `use_right_assets` 使用权资产、`lease_liab` 租赁负债）"
+        "默认不返回，字段定义保留但通常为 null。\n\n"
+        "⚠️ `truncated=true` 表示返回行数触及单次上限 10000，应改用 `period` 按单期分批取。\n\n"
+        "查不到数据时返回空列表，不视为错误。"
+    ),
+    response_description="返回标准化的资产负债表响应体。",
+)
+def get_balance_sheet_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    ts_code: Annotated[
+        str,
+        Query(
+            description="TS 股票代码（必填），如 `600519.SH`。",
+            examples=["600519.SH"],
+        ),
+    ],
+    period: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报告期（每个季度最后一天的日期），如 `20171231` 表示年报、"
+                "`20170630` 表示半年报、`20170930` 表示三季报。"
+            ),
+            examples=["20250930"],
+        ),
+    ] = None,
+    report_type: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报表类型：`1` 合并报表 / `2` 单季合并。只支持 1 和 2；"
+                "不传时按 tushare 默认（1）。"
+            ),
+            examples=["1"],
+        ),
+    ] = None,
+    start_date: Annotated[
+        str | None,
+        Query(
+            description="公告日开始日期（YYYYMMDD）。",
+            examples=["20260101"],
+        ),
+    ] = None,
+    end_date: Annotated[
+        str | None,
+        Query(
+            description="公告日结束日期（YYYYMMDD）。",
+            examples=["20261231"],
+        ),
+    ] = None,
+) -> BalanceSheetResponse:
+    # 路由层只负责参数接收与异常转换，取数逻辑在 service 层。
+    try:
+        data = service.get_balance_sheet(
+            ts_code=ts_code,
+            period=period,
+            report_type=report_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except InvalidQueryError as exc:
+        # ts_code 为空 / 日期区间颠倒 / report_type 非法，属于参数错误
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return BalanceSheetResponse(
+        **success_response(data=data.model_dump(), msg="获取资产负债表成功")
+    )
+
+
+# 获取现金流量表（tushare cashflow_vip）
+@router.get(
+    "/get-cashflow-statement",
+    response_model=CashflowResponse,
+    # 大量科目在具体公司/行业下为空，全量输出会带一堆恒为 null 的键
+    response_model_exclude_none=True,
+    summary="获取现金流量表（单只股票）",
+    description=(
+        "获取上市公司现金流量表（tushare cashflow_vip），"
+        "一行 = 一只股票一个报告期的一种报表类型。\n\n"
+        "**只支持按单只股票查询**：`ts_code` 必填（tushare 该接口文档也是 Y）。\n\n"
+        "参数说明：\n"
+        "- `ts_code`：TS 股票代码，如 `600519.SH`\n"
+        "- `period`：报告期（每个季度最后一天的日期，如 `20171231` 表示年报、"
+        "`20170630` 表示半年报、`20170930` 表示三季报）\n"
+        "- `start_date` / `end_date`：**公告日**开始/结束日期区间（YYYYMMDD）\n"
+        "- `report_type`：报表类型，只支持以下两种；不传时按 tushare 默认（1）\n"
+        "  - `1`：合并报表\n"
+        "  - `2`：单季合并\n\n"
+        "返回字段（tushare 原生英文名），常用科目：\n"
+        "- 表头：`ts_code` / `ann_date` / `f_ann_date` / `end_date` 报告期 / "
+        "`comp_type` 公司类型 / `report_type` / `end_type` 报告期类型\n"
+        "- 经营活动：`c_inf_fr_operate_a` 经营活动现金流入小计，"
+        "`st_cash_out_act` 经营活动现金流出小计，`n_cashflow_act` 经营活动产生的现金流量净额\n"
+        "- 投资活动：`stot_inflows_inv_act` 投资活动现金流入小计，"
+        "`stot_out_inv_act` 投资活动现金流出小计，`n_cashflow_inv_act` 投资活动产生的现金流量净额\n"
+        "- 筹资活动：`stot_cash_in_fnc_act` 筹资活动现金流入小计，"
+        "`stot_cashout_fnc_act` 筹资活动现金流出小计，`n_cash_flows_fnc_act` 筹资活动产生的现金流量净额\n"
+        "- 汇总：`eff_fx_flu_cash` 汇率变动对现金的影响，`n_incr_cash_cash_equ` 现金及现金等价物净增加额，"
+        "`c_cash_equ_beg_period` 期初余额，`c_cash_equ_end_period` 期末余额\n"
+        "- 其他：`update_flag` 更新标识（1 最新）\n\n"
+        "⚠️ `truncated=true` 表示返回行数触及单次上限 10000，应改用 `period` 按单期分批取。\n\n"
+        "查不到数据时返回空列表，不视为错误。"
+    ),
+    response_description="返回标准化的现金流量表响应体。",
+)
+def get_cashflow_statement_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    ts_code: Annotated[
+        str,
+        Query(
+            description="TS 股票代码（必填），如 `600519.SH`。",
+            examples=["600519.SH"],
+        ),
+    ],
+    period: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报告期（每个季度最后一天的日期），如 `20171231` 表示年报、"
+                "`20170630` 表示半年报、`20170930` 表示三季报。"
+            ),
+            examples=["20250930"],
+        ),
+    ] = None,
+    report_type: Annotated[
+        str | None,
+        Query(
+            description=(
+                "报表类型：`1` 合并报表 / `2` 单季合并。只支持 1 和 2；"
+                "不传时按 tushare 默认（1）。"
+            ),
+            examples=["1"],
+        ),
+    ] = None,
+    start_date: Annotated[
+        str | None,
+        Query(
+            description="公告日开始日期（YYYYMMDD）。",
+            examples=["20260101"],
+        ),
+    ] = None,
+    end_date: Annotated[
+        str | None,
+        Query(
+            description="公告日结束日期（YYYYMMDD）。",
+            examples=["20261231"],
+        ),
+    ] = None,
+) -> CashflowResponse:
+    # 路由层只负责参数接收与异常转换，取数逻辑在 service 层。
+    try:
+        data = service.get_cashflow_statement(
+            ts_code=ts_code,
+            period=period,
+            report_type=report_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
+    except InvalidQueryError as exc:
+        # ts_code 为空 / 日期区间颠倒 / report_type 非法，属于参数错误
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return CashflowResponse(
+        **success_response(data=data.model_dump(), msg="获取现金流量表成功")
+    )
+
+
+# 获取申万行业分类（tushare index_classify）
+@router.get(
+    "/get-industry-classify",
+    response_model=IndustryClassifyResponse,
+    response_model_exclude_none=True,
+    summary="获取申万行业分类",
+    description=(
+        "获取申万行业分类树（tushare index_classify），一行 = 一个申万行业节点。\n\n"
+        "参数均可选：\n"
+        "- `index_code`：指数代码，如 `801010.SI`\n"
+        "- `level`：行业分级，`L1` 一级 / `L2` 二级 / `L3` 三级\n"
+        "- `parent_code`：父级行业代码（查该行业的下级分类）\n\n"
+        "分类版本固定为 `SW2021`（申万2021版），不提供 `src` 入参。\n\n"
+        "返回字段：`index_code` 指数代码、`industry_name` 行业名称、`level` 分级、"
+        "`industry_code` 行业代码、`is_pub` 是否发布、`parent_code` 父级代码。\n\n"
+        "查不到数据时返回空列表，不视为错误。"
+    ),
+    response_description="返回标准化的申万行业分类响应体。",
+)
+def get_industry_classify_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    index_code: Annotated[
+        str | None,
+        Query(description="指数代码，如 `801010.SI`。", examples=["801010.SI"]),
+    ] = None,
+    level: Annotated[
+        str | None,
+        Query(description="行业分级：`L1` 一级 / `L2` 二级 / `L3` 三级。", examples=["L1"]),
+    ] = None,
+    parent_code: Annotated[
+        str | None,
+        Query(description="父级行业代码，如 `801010.SI`。", examples=["801010.SI"]),
+    ] = None,
+) -> IndustryClassifyResponse:
+    try:
+        data = service.get_industry_classify(
+            index_code=index_code,
+            level=level,
+            parent_code=parent_code,
+        )
+    except InvalidQueryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return IndustryClassifyResponse(
+        **success_response(data=data.model_dump(), msg="获取申万行业分类成功")
+    )
+
+
+# 获取申万行业成分（tushare index_member_all）
+@router.get(
+    "/get-industry-member",
+    response_model=IndustryMemberResponse,
+    response_model_exclude_none=True,
+    summary="获取申万行业成分",
+    description=(
+        "获取申万行业成分股（tushare index_member_all），"
+        "一行 = 一只股票在一个申万行业中的归属记录（含纳入/剔除日期）。\n\n"
+        "参数均可选：\n"
+        "- `l1_code` / `l2_code` / `l3_code`：申万一/二/三级行业代码，如 `801010.SI`\n"
+        "- `ts_code`：TS 股票代码，如 `600519.SH`\n"
+        "- `is_new`：是否最新，`Y` 是 / `N` 否（只取当前最新成分传 `Y`）\n\n"
+        "返回字段：`l1_code`/`l1_name`、`l2_code`/`l2_name`、`l3_code`/`l3_name`、"
+        "`ts_code` 股票代码、`name` 股票名称、`in_date` 纳入日期、`out_date` 剔除日期、"
+        "`is_new` 是否最新。\n\n"
+        "⚠️ `truncated=true` 表示返回行数触及单次上限 10000，应缩小行业范围或加 `is_new=Y` 后分批取。\n\n"
+        "查不到数据时返回空列表，不视为错误。"
+    ),
+    response_description="返回标准化的申万行业成分响应体。",
+)
+def get_industry_member_v2(
+    service: Annotated[StockServiceV2, Depends(get_stock_service_v2)],
+    l1_code: Annotated[
+        str | None,
+        Query(description="申万一级行业代码，如 `801010.SI`。", examples=["801010.SI"]),
+    ] = None,
+    l2_code: Annotated[
+        str | None,
+        Query(description="申万二级行业代码。", examples=["801011.SI"]),
+    ] = None,
+    l3_code: Annotated[
+        str | None,
+        Query(description="申万三级行业代码。", examples=["801011.SI"]),
+    ] = None,
+    ts_code: Annotated[
+        str | None,
+        Query(description="TS 股票代码，如 `600519.SH`。", examples=["600519.SH"]),
+    ] = None,
+    is_new: Annotated[
+        str | None,
+        Query(description="是否最新：`Y` 是 / `N` 否。", examples=["Y"]),
+    ] = None,
+) -> IndustryMemberResponse:
+    try:
+        data = service.get_industry_member(
+            l1_code=l1_code,
+            l2_code=l2_code,
+            l3_code=l3_code,
+            ts_code=ts_code,
+            is_new=is_new,
+        )
+    except InvalidQueryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
+    except StockDataUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)
+        ) from exc
+
+    return IndustryMemberResponse(
+        **success_response(data=data.model_dump(), msg="获取申万行业成分成功")
     )

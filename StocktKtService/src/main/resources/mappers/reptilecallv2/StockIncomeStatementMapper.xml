@@ -1,0 +1,249 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名（reptilecallv2 包）。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockIncomeStatementMapper">
+
+    <!--
+      幂等键 uk_ts_code_end_report = (ts_code, end_date, report_type)：
+      一只股票一个报告期的一种报表类型一行（合并报表 1 / 单季合并 2 各占一行，互不覆盖）。
+
+      列清单与 VALUES 占位符必须一一对应（数值列较多，改字段时两边一起改，数量对不上会直接报
+      Column count doesn't match value count）。
+
+      可空列显式写 jdbcType：项目没开 jdbcTypeForNull，不写的话 MyBatis 在 null 上
+      会退化成 JdbcType.OTHER，MySQL 驱动可能直接报错。
+
+      ON DUPLICATE KEY UPDATE 刻意不更新 ts_code / end_date / report_type —— 它们是唯一键，
+      冲突时值必然相同。报表科目空值按原样写入 NULL（覆盖旧值），与「原样落库」口径一致。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_income_statement_v2
+        (        ts_code, ann_date, f_ann_date, end_date, report_type, comp_type, end_type, basic_eps, diluted_eps, total_revenue,
+        revenue, int_income, prem_earned, comm_income, n_commis_income, n_oth_income, n_oth_b_income, prem_income, out_prem, une_prem_reser,
+        reins_income, n_sec_tb_income, n_sec_uw_income, n_asset_mg_income, oth_b_income, fv_value_chg_gain, invest_income, ass_invest_income, forex_gain, total_cogs,
+        oper_cost, int_exp, comm_exp, biz_tax_surchg, sell_exp, admin_exp, fin_exp, assets_impair_loss, prem_refund, compens_payout,
+        reser_insur_liab, div_payt, reins_exp, oper_exp, compens_payout_refu, insur_reser_refu, reins_cost_refund, other_bus_cost, operate_profit, non_oper_income,
+        non_oper_exp, nca_disploss, total_profit, income_tax, n_income, n_income_attr_p, minority_gain, oth_compr_income, t_compr_income, compr_inc_attr_p,
+        compr_inc_attr_m_s, ebit, ebitda, insurance_exp, undist_profit, distable_profit, rd_exp, fin_exp_int_exp, fin_exp_int_inc, transfer_surplus_rese,
+        transfer_housing_imprest, transfer_oth, adj_lossgain, withdra_legal_surplus, withdra_legal_pubfund, withdra_biz_devfund, withdra_rese_fund, withdra_oth_ersu, workers_welfare, distr_profit_shrhder,
+        prfshare_payable_dvd, comshare_payable_dvd, capit_comstock_div, net_after_nr_lp_correct, credit_impa_loss, net_expo_hedging_benefits, oth_impair_loss_assets, total_opcost, amodcost_fin_assets, oth_income,
+        asset_disp_income, continued_net_profit, end_net_profit, update_flag)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (
+             #{it.tsCode,jdbcType=VARCHAR},
+             #{it.annDate,jdbcType=DATE},
+             #{it.fAnnDate,jdbcType=DATE},
+             #{it.endDate,jdbcType=DATE},
+             #{it.reportType,jdbcType=VARCHAR},
+             #{it.compType,jdbcType=VARCHAR},
+             #{it.endType,jdbcType=VARCHAR},
+             #{it.basicEps,jdbcType=DECIMAL},
+             #{it.dilutedEps,jdbcType=DECIMAL},
+             #{it.totalRevenue,jdbcType=DECIMAL},
+             #{it.revenue,jdbcType=DECIMAL},
+             #{it.intIncome,jdbcType=DECIMAL},
+             #{it.premEarned,jdbcType=DECIMAL},
+             #{it.commIncome,jdbcType=DECIMAL},
+             #{it.nCommisIncome,jdbcType=DECIMAL},
+             #{it.nOthIncome,jdbcType=DECIMAL},
+             #{it.nOthBIncome,jdbcType=DECIMAL},
+             #{it.premIncome,jdbcType=DECIMAL},
+             #{it.outPrem,jdbcType=DECIMAL},
+             #{it.unePremReser,jdbcType=DECIMAL},
+             #{it.reinsIncome,jdbcType=DECIMAL},
+             #{it.nSecTbIncome,jdbcType=DECIMAL},
+             #{it.nSecUwIncome,jdbcType=DECIMAL},
+             #{it.nAssetMgIncome,jdbcType=DECIMAL},
+             #{it.othBIncome,jdbcType=DECIMAL},
+             #{it.fvValueChgGain,jdbcType=DECIMAL},
+             #{it.investIncome,jdbcType=DECIMAL},
+             #{it.assInvestIncome,jdbcType=DECIMAL},
+             #{it.forexGain,jdbcType=DECIMAL},
+             #{it.totalCogs,jdbcType=DECIMAL},
+             #{it.operCost,jdbcType=DECIMAL},
+             #{it.intExp,jdbcType=DECIMAL},
+             #{it.commExp,jdbcType=DECIMAL},
+             #{it.bizTaxSurchg,jdbcType=DECIMAL},
+             #{it.sellExp,jdbcType=DECIMAL},
+             #{it.adminExp,jdbcType=DECIMAL},
+             #{it.finExp,jdbcType=DECIMAL},
+             #{it.assetsImpairLoss,jdbcType=DECIMAL},
+             #{it.premRefund,jdbcType=DECIMAL},
+             #{it.compensPayout,jdbcType=DECIMAL},
+             #{it.reserInsurLiab,jdbcType=DECIMAL},
+             #{it.divPayt,jdbcType=DECIMAL},
+             #{it.reinsExp,jdbcType=DECIMAL},
+             #{it.operExp,jdbcType=DECIMAL},
+             #{it.compensPayoutRefu,jdbcType=DECIMAL},
+             #{it.insurReserRefu,jdbcType=DECIMAL},
+             #{it.reinsCostRefund,jdbcType=DECIMAL},
+             #{it.otherBusCost,jdbcType=DECIMAL},
+             #{it.operateProfit,jdbcType=DECIMAL},
+             #{it.nonOperIncome,jdbcType=DECIMAL},
+             #{it.nonOperExp,jdbcType=DECIMAL},
+             #{it.ncaDisploss,jdbcType=DECIMAL},
+             #{it.totalProfit,jdbcType=DECIMAL},
+             #{it.incomeTax,jdbcType=DECIMAL},
+             #{it.nIncome,jdbcType=DECIMAL},
+             #{it.nIncomeAttrP,jdbcType=DECIMAL},
+             #{it.minorityGain,jdbcType=DECIMAL},
+             #{it.othComprIncome,jdbcType=DECIMAL},
+             #{it.tComprIncome,jdbcType=DECIMAL},
+             #{it.comprIncAttrP,jdbcType=DECIMAL},
+             #{it.comprIncAttrMS,jdbcType=DECIMAL},
+             #{it.ebit,jdbcType=DECIMAL},
+             #{it.ebitda,jdbcType=DECIMAL},
+             #{it.insuranceExp,jdbcType=DECIMAL},
+             #{it.undistProfit,jdbcType=DECIMAL},
+             #{it.distableProfit,jdbcType=DECIMAL},
+             #{it.rdExp,jdbcType=DECIMAL},
+             #{it.finExpIntExp,jdbcType=DECIMAL},
+             #{it.finExpIntInc,jdbcType=DECIMAL},
+             #{it.transferSurplusRese,jdbcType=DECIMAL},
+             #{it.transferHousingImprest,jdbcType=DECIMAL},
+             #{it.transferOth,jdbcType=DECIMAL},
+             #{it.adjLossgain,jdbcType=DECIMAL},
+             #{it.withdraLegalSurplus,jdbcType=DECIMAL},
+             #{it.withdraLegalPubfund,jdbcType=DECIMAL},
+             #{it.withdraBizDevfund,jdbcType=DECIMAL},
+             #{it.withdraReseFund,jdbcType=DECIMAL},
+             #{it.withdraOthErsu,jdbcType=DECIMAL},
+             #{it.workersWelfare,jdbcType=DECIMAL},
+             #{it.distrProfitShrhder,jdbcType=DECIMAL},
+             #{it.prfsharePayableDvd,jdbcType=DECIMAL},
+             #{it.comsharePayableDvd,jdbcType=DECIMAL},
+             #{it.capitComstockDiv,jdbcType=DECIMAL},
+             #{it.netAfterNrLpCorrect,jdbcType=DECIMAL},
+             #{it.creditImpaLoss,jdbcType=DECIMAL},
+             #{it.netExpoHedgingBenefits,jdbcType=DECIMAL},
+             #{it.othImpairLossAssets,jdbcType=DECIMAL},
+             #{it.totalOpcost,jdbcType=DECIMAL},
+             #{it.amodcostFinAssets,jdbcType=DECIMAL},
+             #{it.othIncome,jdbcType=DECIMAL},
+             #{it.assetDispIncome,jdbcType=DECIMAL},
+             #{it.continuedNetProfit,jdbcType=DECIMAL},
+             #{it.endNetProfit,jdbcType=DECIMAL},
+             #{it.updateFlag,jdbcType=VARCHAR}
+            )
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        ann_date = VALUES(ann_date),
+        f_ann_date = VALUES(f_ann_date),
+        comp_type = VALUES(comp_type),
+        end_type = VALUES(end_type),
+        basic_eps = VALUES(basic_eps),
+        diluted_eps = VALUES(diluted_eps),
+        total_revenue = VALUES(total_revenue),
+        revenue = VALUES(revenue),
+        int_income = VALUES(int_income),
+        prem_earned = VALUES(prem_earned),
+        comm_income = VALUES(comm_income),
+        n_commis_income = VALUES(n_commis_income),
+        n_oth_income = VALUES(n_oth_income),
+        n_oth_b_income = VALUES(n_oth_b_income),
+        prem_income = VALUES(prem_income),
+        out_prem = VALUES(out_prem),
+        une_prem_reser = VALUES(une_prem_reser),
+        reins_income = VALUES(reins_income),
+        n_sec_tb_income = VALUES(n_sec_tb_income),
+        n_sec_uw_income = VALUES(n_sec_uw_income),
+        n_asset_mg_income = VALUES(n_asset_mg_income),
+        oth_b_income = VALUES(oth_b_income),
+        fv_value_chg_gain = VALUES(fv_value_chg_gain),
+        invest_income = VALUES(invest_income),
+        ass_invest_income = VALUES(ass_invest_income),
+        forex_gain = VALUES(forex_gain),
+        total_cogs = VALUES(total_cogs),
+        oper_cost = VALUES(oper_cost),
+        int_exp = VALUES(int_exp),
+        comm_exp = VALUES(comm_exp),
+        biz_tax_surchg = VALUES(biz_tax_surchg),
+        sell_exp = VALUES(sell_exp),
+        admin_exp = VALUES(admin_exp),
+        fin_exp = VALUES(fin_exp),
+        assets_impair_loss = VALUES(assets_impair_loss),
+        prem_refund = VALUES(prem_refund),
+        compens_payout = VALUES(compens_payout),
+        reser_insur_liab = VALUES(reser_insur_liab),
+        div_payt = VALUES(div_payt),
+        reins_exp = VALUES(reins_exp),
+        oper_exp = VALUES(oper_exp),
+        compens_payout_refu = VALUES(compens_payout_refu),
+        insur_reser_refu = VALUES(insur_reser_refu),
+        reins_cost_refund = VALUES(reins_cost_refund),
+        other_bus_cost = VALUES(other_bus_cost),
+        operate_profit = VALUES(operate_profit),
+        non_oper_income = VALUES(non_oper_income),
+        non_oper_exp = VALUES(non_oper_exp),
+        nca_disploss = VALUES(nca_disploss),
+        total_profit = VALUES(total_profit),
+        income_tax = VALUES(income_tax),
+        n_income = VALUES(n_income),
+        n_income_attr_p = VALUES(n_income_attr_p),
+        minority_gain = VALUES(minority_gain),
+        oth_compr_income = VALUES(oth_compr_income),
+        t_compr_income = VALUES(t_compr_income),
+        compr_inc_attr_p = VALUES(compr_inc_attr_p),
+        compr_inc_attr_m_s = VALUES(compr_inc_attr_m_s),
+        ebit = VALUES(ebit),
+        ebitda = VALUES(ebitda),
+        insurance_exp = VALUES(insurance_exp),
+        undist_profit = VALUES(undist_profit),
+        distable_profit = VALUES(distable_profit),
+        rd_exp = VALUES(rd_exp),
+        fin_exp_int_exp = VALUES(fin_exp_int_exp),
+        fin_exp_int_inc = VALUES(fin_exp_int_inc),
+        transfer_surplus_rese = VALUES(transfer_surplus_rese),
+        transfer_housing_imprest = VALUES(transfer_housing_imprest),
+        transfer_oth = VALUES(transfer_oth),
+        adj_lossgain = VALUES(adj_lossgain),
+        withdra_legal_surplus = VALUES(withdra_legal_surplus),
+        withdra_legal_pubfund = VALUES(withdra_legal_pubfund),
+        withdra_biz_devfund = VALUES(withdra_biz_devfund),
+        withdra_rese_fund = VALUES(withdra_rese_fund),
+        withdra_oth_ersu = VALUES(withdra_oth_ersu),
+        workers_welfare = VALUES(workers_welfare),
+        distr_profit_shrhder = VALUES(distr_profit_shrhder),
+        prfshare_payable_dvd = VALUES(prfshare_payable_dvd),
+        comshare_payable_dvd = VALUES(comshare_payable_dvd),
+        capit_comstock_div = VALUES(capit_comstock_div),
+        net_after_nr_lp_correct = VALUES(net_after_nr_lp_correct),
+        credit_impa_loss = VALUES(credit_impa_loss),
+        net_expo_hedging_benefits = VALUES(net_expo_hedging_benefits),
+        oth_impair_loss_assets = VALUES(oth_impair_loss_assets),
+        total_opcost = VALUES(total_opcost),
+        amodcost_fin_assets = VALUES(amodcost_fin_assets),
+        oth_income = VALUES(oth_income),
+        asset_disp_income = VALUES(asset_disp_income),
+        continued_net_profit = VALUES(continued_net_profit),
+        end_net_profit = VALUES(end_net_profit),
+        update_flag = VALUES(update_flag)
+    </insert>
+
+    <!-- 表内总条数，仅用于同步日志核对（单只股票一百多行，COUNT(*) 代价可忽略） -->
+    <select id="countAll" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_income_statement_v2
+    </select>
+
+    <!--
+      按报告期末 end_date 筛区间，返回整行（列名保持数据库 snake_case，与 tushare 字段一致）。
+      当前端只要历史报表数据，SELECT * 不会多取无用的列；日期列由 Service 统一格式化为 yyyy-MM-dd，
+      id / created_at / updated_at 也在 Service 层剔除。
+      命中唯一索引 uk_ts_code_end_report 的最左前缀 ts_code，再按 end_date 范围扫描。
+    -->
+    <select id="selectRangeRows" resultType="java.util.LinkedHashMap">
+        SELECT *
+        FROM stock_income_statement_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND end_date &gt;= #{startDate,jdbcType=DATE}
+          AND end_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY end_date ASC, report_type ASC
+    </select>
+
+</mapper>

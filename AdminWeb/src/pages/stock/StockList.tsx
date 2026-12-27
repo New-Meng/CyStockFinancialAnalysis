@@ -1,11 +1,17 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { App, Button, Card, Empty, Table, Tag, Tooltip, Typography, type TableProps } from 'antd'
 import SearchWidget, {
   type SearchFieldConfig,
   type SearchValues,
+  type SearchWidgetActions,
 } from '../../components/search-widget'
 import { fetchStockList, type StockBasicItem, type StockListParams } from '../../api/stock'
+import {
+  INDUSTRY_LEVEL_META,
+  INDUSTRY_LEVEL_OPTIONS,
+  INDUSTRY_TYPE_OPTIONS,
+} from '../../constants/industry'
 import { STOCK_IS_HS_META, STOCK_LIST_STATUS_META } from '../../constants/stock'
 import { formatYmd } from '../../utils/stock'
 
@@ -13,7 +19,7 @@ import { formatYmd } from '../../utils/stock'
 const DEFAULT_PAGE_SIZE = 20
 const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 
-/** 搜索项配置：股票代码、股票名称、地区、所属行业、实控人性质 */
+/** 搜索项配置：股票代码、股票名称、地区、所属行业、实控人性质、行业分类过滤（编制类型 / 等级 / 代码） */
 const searchConfig: SearchFieldConfig[] = [
   {
     name: 'symbol',
@@ -50,7 +56,42 @@ const searchConfig: SearchFieldConfig[] = [
     placeholder: '如 地方国企',
     componentProps: { maxLength: 32 },
   },
+  {
+    name: 'industryType',
+    label: '编制行业类型',
+    type: 'select',
+    options: INDUSTRY_TYPE_OPTIONS,
+    placeholder: '如 申万',
+    transform: (value) => (typeof value === 'string' ? value.toUpperCase() : value),
+  },
+  {
+    name: 'industryLevel',
+    label: '行业分类等级',
+    type: 'select',
+    options: INDUSTRY_LEVEL_OPTIONS,
+    placeholder: '如 三级行业',
+    transform: (value) => (typeof value === 'string' ? value.toUpperCase() : value),
+  },
+  {
+    name: 'industryCode',
+    label: '行业分类代码',
+    type: 'input',
+    placeholder: '如 850111.SI',
+    componentProps: { maxLength: 16 },
+  },
 ]
+
+/** 全部搜索字段的空值（从行业分类页带条件跳转时，先清掉旧条件再写入行业筛选） */
+const EMPTY_SEARCH_VALUES: SearchValues = {
+  symbol: undefined,
+  name: undefined,
+  area: undefined,
+  industry: undefined,
+  actEntType: undefined,
+  industryType: undefined,
+  industryLevel: undefined,
+  industryCode: undefined,
+}
 
 /** 把搜索组件收集到的值转换成列表接口的查询参数 */
 function buildListParams(values: SearchValues): StockListParams {
@@ -60,11 +101,51 @@ function buildListParams(values: SearchValues): StockListParams {
     area: values.area || undefined,
     industry: values.industry || undefined,
     actEntType: values.actEntType || undefined,
+    industryType: values.industryType || undefined,
+    industryLevel: values.industryLevel || undefined,
+    industryCode: values.industryCode || undefined,
   }
+}
+
+/**
+ * 从地址栏读取行业分类跳转参数（申万行业分类页「查看明细」带入）：
+ * industryType / industryLevel / industryCode。没传 industryType 时视为没有行业筛选（等级/代码也忽略，与后端同口径）。
+ */
+function parseIndustryFilter(search: string): SearchValues | null {
+  const sp = new URLSearchParams(search)
+  const industryType = sp.get('industryType')?.trim().toUpperCase()
+  if (!industryType) return null
+  const industryLevel = sp.get('industryLevel')?.trim().toUpperCase() || undefined
+  const industryCode = sp.get('industryCode')?.trim() || undefined
+  return { industryType, industryLevel, industryCode }
+}
+
+type IndustryLevel = 'L1' | 'L2' | 'L3'
+
+/** 申万行业链中的一段（只保留代码与名称都有的级别） */
+interface SwIndustryLink {
+  level: IndustryLevel
+  code: string
+  name: string
+}
+
+/** 从股票行数据提取申万一/二/三级行业（无归属或该级为空则跳过，保持一→二→三顺序） */
+function resolveSwIndustryChain(record: StockBasicItem): SwIndustryLink[] {
+  const levels: Array<{ level: IndustryLevel; code?: string | null; name?: string | null }> = [
+    { level: 'L1', code: record.swL1Code, name: record.swL1Name },
+    { level: 'L2', code: record.swL2Code, name: record.swL2Name },
+    { level: 'L3', code: record.swL3Code, name: record.swL3Name },
+  ]
+  const chain: SwIndustryLink[] = []
+  levels.forEach((it) => {
+    if (it.code && it.name) chain.push({ level: it.level, code: it.code, name: it.name })
+  })
+  return chain
 }
 
 const createColumns = (
   onViewDetail: (record: StockBasicItem) => void,
+  onViewIndustry: (level: IndustryLevel, code: string) => void,
 ): NonNullable<TableProps<StockBasicItem>['columns']> => [
   {
     title: '股票代码',
@@ -93,18 +174,34 @@ const createColumns = (
     render: (value: string) => <span className="stock-ts-code">{value}</span>,
   },
   {
-    title: '拼音',
-    dataIndex: 'cnspell',
-    width: 64,
+    title: '申万行业',
+    key: 'swIndustry',
+    width: 240,
     ellipsis: { showTitle: false },
-    render: (value?: string | null) =>
-      value ? (
-        <Tooltip title={value}>
-          <span className="stock-cnspell">{value}</span>
+    render: (_, record) => {
+      const chain = resolveSwIndustryChain(record)
+      if (!chain.length) return '-'
+      const tip = chain
+        .map((it) => `${INDUSTRY_LEVEL_META[it.level].label}：${it.name}（${it.code}）`)
+        .join('\n')
+      return (
+        <Tooltip title={<span style={{ whiteSpace: 'pre-line' }}>{tip}</span>} placement="topLeft">
+          <span className="stock-sw-industry">
+            {chain.map((it, index) => (
+              <Fragment key={it.level}>
+                {index > 0 ? <span className="stock-sw-sep"> / </span> : null}
+                <Typography.Link
+                  className="stock-sw-link"
+                  onClick={() => onViewIndustry(it.level, it.code)}
+                >
+                  {it.name}
+                </Typography.Link>
+              </Fragment>
+            ))}
+          </span>
         </Tooltip>
-      ) : (
-        '-'
-      ),
+      )
+    },
   },
   {
     title: '地区',
@@ -233,6 +330,8 @@ const createColumns = (
 export default function StockList() {
   const { message } = App.useApp()
   const navigate = useNavigate()
+  const location = useLocation()
+  const searchRef = useRef<SearchWidgetActions>(null)
   const [stocks, setStocks] = useState<StockBasicItem[]>([])
   const [loading, setLoading] = useState(false)
   const [current, setCurrent] = useState(1)
@@ -242,6 +341,8 @@ export default function StockList() {
   const lastValuesRef = useRef<SearchValues>({})
   // 请求序号：后发出的请求覆盖先发出的，避免慢响应把新结果冲掉
   const requestSeq = useRef(0)
+  // 地址栏带入的行业分类筛选（申万行业分类页「查看明细」跳转时带 industryType/industryLevel/industryCode）
+  const industryFilter = useMemo(() => parseIndustryFilter(location.search), [location.search])
 
   // 打开股票详情页：标签页标题优先展示「名称(代码)」，路由缓存按完整地址区分
   const handleViewDetail = useCallback(
@@ -253,7 +354,19 @@ export default function StockList() {
     [navigate],
   )
 
-  const columns = useMemo(() => createColumns(handleViewDetail), [handleViewDetail])
+  // 点击申万一级/二级/三级行业：带行业级别 + 指数代码跳转行业分类页，由该页读取参数回填条件并查询
+  const handleViewIndustry = useCallback(
+    (level: IndustryLevel, code: string) => {
+      const params = new URLSearchParams({ level, indexCode: code })
+      navigate(`/industry/classify?${params.toString()}`)
+    },
+    [navigate],
+  )
+
+  const columns = useMemo(
+    () => createColumns(handleViewDetail, handleViewIndustry),
+    [handleViewDetail, handleViewIndustry],
+  )
 
   const loadStocks = useCallback(
     async (values: SearchValues, page: number, size: number) => {
@@ -285,10 +398,15 @@ export default function StockList() {
     [loadStocks, pageSize],
   )
 
-  // 首次进入页面拉取第一页
+  // 首次进入页面拉取第一页；从行业分类页跳转带条件时，把条件回填到搜索表单并按其查询（其余旧条件清掉）
   useEffect(() => {
+    if (industryFilter) {
+      searchRef.current?.form.setFieldsValue({ ...EMPTY_SEARCH_VALUES, ...industryFilter })
+      void loadStocks(industryFilter, 1, DEFAULT_PAGE_SIZE)
+      return
+    }
     void loadStocks({}, 1, DEFAULT_PAGE_SIZE)
-  }, [loadStocks])
+  }, [industryFilter, loadStocks])
 
   const handlePageChange = (page: number, size: number) => {
     const nextSize = size || pageSize
@@ -299,7 +417,12 @@ export default function StockList() {
 
   return (
     <div className="stock-list-page">
-      <SearchWidget searchConfig={searchConfig} loading={loading} onSearch={handleSearch} />
+      <SearchWidget
+        ref={searchRef}
+        searchConfig={searchConfig}
+        loading={loading}
+        onSearch={handleSearch}
+      />
 
       <Card
         className="page-card"
@@ -322,7 +445,7 @@ export default function StockList() {
             showTotal: (count) => `共 ${count} 条`,
             onChange: handlePageChange,
           }}
-          scroll={{ x: 1072 }}
+          scroll={{ x: 1248 }}
           locale={{
             emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无股票数据" />,
           }}

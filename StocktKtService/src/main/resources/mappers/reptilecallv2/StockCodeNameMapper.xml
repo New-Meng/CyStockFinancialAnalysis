@@ -71,6 +71,7 @@
         SELECT COUNT(*) FROM stock_code_name_v2
     </select>
 
+
     <!--
       合计同步的循环名单。ORDER BY ts_code 让两轮遍历顺序一致：
       断点续跑、进度描述（「已处理 3000/5583」）、失败排查都依赖这个稳定性。
@@ -113,7 +114,36 @@
     </sql>
 
     <!--
+      股票列表查询专用结果映射：在基础映射上多出 LEFT JOIN stock_industry_member_v2
+      带出的 6 个申万行业列（列别名 sw_ 前缀）。其它查询仍用 StockCodeNameResultMap，不映射这几列。
+    -->
+    <resultMap id="StockListResultMap"
+               type="com.example.StocktKtService.mybatis.entity.reptilecallv2.StockCodeNameEntity"
+               extends="StockCodeNameResultMap">
+        <result column="sw_l1_code" property="swL1Code"/>
+        <result column="sw_l1_name" property="swL1Name"/>
+        <result column="sw_l2_code" property="swL2Code"/>
+        <result column="sw_l2_name" property="swL2Name"/>
+        <result column="sw_l3_code" property="swL3Code"/>
+        <result column="sw_l3_name" property="swL3Name"/>
+    </resultMap>
+
+    <!--
+      列表查询列：主表列全部带 c. 前缀（LEFT JOIN 后 ts_code / name 两张表都有，不加前缀 ambiguous），
+      并带出申万当前一/二/三级行业代码（index_code）与名称。
+    -->
+    <sql id="StockList_Column_List">
+        c.id, c.ts_code, c.symbol, c.name, c.area, c.industry, c.fullname, c.enname, c.cnspell, c.market,
+        c.exchange, c.curr_type, c.list_status, c.list_date, c.delist_date, c.is_hs, c.act_name, c.act_ent_type,
+        m.l1_code AS sw_l1_code, m.l1_name AS sw_l1_name,
+        m.l2_code AS sw_l2_code, m.l2_name AS sw_l2_name,
+        m.l3_code AS sw_l3_code, m.l3_name AS sw_l3_name
+    </sql>
+
+    <!--
       查询过滤条件：countByFilter 与 selectPage 共用，保证总数与列表同口径。
+      主表别名统一用 c（stock_code_name_v2）：selectPage 会 LEFT JOIN stock_industry_member_v2，
+      两张表都有 ts_code / name 列，不加前缀会 ambiguous。
       - symbol / tsCode 精确匹配（调用方按入参是否带后缀二选一传入）；
       - name / area / industry / actEntType 用包含匹配（LIKE '%值%'）；
       - 空串视为不过滤（Service 已 trim，这里再兜一层）。
@@ -121,38 +151,101 @@
     <sql id="StockBasicFilter">
         <where>
             <if test="symbol != null and symbol != ''">
-                AND symbol = #{symbol,jdbcType=VARCHAR}
+                AND c.symbol = #{symbol,jdbcType=VARCHAR}
             </if>
             <if test="tsCode != null and tsCode != ''">
-                AND ts_code = #{tsCode,jdbcType=VARCHAR}
+                AND c.ts_code = #{tsCode,jdbcType=VARCHAR}
             </if>
             <if test="name != null and name != ''">
-                AND name LIKE CONCAT('%', #{name,jdbcType=VARCHAR}, '%')
+                AND c.name LIKE CONCAT('%', #{name,jdbcType=VARCHAR}, '%')
             </if>
             <if test="area != null and area != ''">
-                AND area LIKE CONCAT('%', #{area,jdbcType=VARCHAR}, '%')
+                AND c.area LIKE CONCAT('%', #{area,jdbcType=VARCHAR}, '%')
             </if>
             <if test="industry != null and industry != ''">
-                AND industry LIKE CONCAT('%', #{industry,jdbcType=VARCHAR}, '%')
+                AND c.industry LIKE CONCAT('%', #{industry,jdbcType=VARCHAR}, '%')
             </if>
             <if test="actEntType != null and actEntType != ''">
-                AND act_ent_type LIKE CONCAT('%', #{actEntType,jdbcType=VARCHAR}, '%')
+                AND c.act_ent_type LIKE CONCAT('%', #{actEntType,jdbcType=VARCHAR}, '%')
+            </if>
+            <!--
+              行业分类过滤：只有传了编制行业类型（Service 已校验为 SW=申万）才拼接该子条件；
+              没传类型时等级/代码一律忽略（Service 已置空，这里再兜一层）。
+              SW 的数据在 stock_industry_member_v2（ts_code -> l1/l2/l3_code，均为申万 index_code）。
+              子查询别名用 im，避免与外层 selectPage 的 LEFT JOIN 别名 m 混淆。
+              一只股票最多一行成分记录，EXISTS 不会放大总数。
+              industryLevel 为空但有 industryCode 时，三个级别任一命中即可。
+            -->
+            <if test="industryType != null and industryType != ''">
+                AND EXISTS (
+                    SELECT 1
+                    FROM stock_industry_member_v2 im
+                    WHERE im.ts_code = c.ts_code
+                    <choose>
+                        <when test="industryLevel != null and industryLevel != ''">
+                            <choose>
+                                <when test='industryLevel == "L1"'>
+                                    <choose>
+                                        <when test="industryCode != null and industryCode != ''">
+                                            AND im.l1_code = #{industryCode,jdbcType=VARCHAR}
+                                        </when>
+                                        <otherwise>
+                                            AND im.l1_code &lt;&gt; ''
+                                        </otherwise>
+                                    </choose>
+                                </when>
+                                <when test='industryLevel == "L2"'>
+                                    <choose>
+                                        <when test="industryCode != null and industryCode != ''">
+                                            AND im.l2_code = #{industryCode,jdbcType=VARCHAR}
+                                        </when>
+                                        <otherwise>
+                                            AND im.l2_code &lt;&gt; ''
+                                        </otherwise>
+                                    </choose>
+                                </when>
+                                <otherwise>
+                                    <choose>
+                                        <when test="industryCode != null and industryCode != ''">
+                                            AND im.l3_code = #{industryCode,jdbcType=VARCHAR}
+                                        </when>
+                                        <otherwise>
+                                            AND im.l3_code &lt;&gt; ''
+                                        </otherwise>
+                                    </choose>
+                                </otherwise>
+                            </choose>
+                        </when>
+                        <otherwise>
+                            <if test="industryCode != null and industryCode != ''">
+                                AND (im.l1_code = #{industryCode,jdbcType=VARCHAR}
+                                     OR im.l2_code = #{industryCode,jdbcType=VARCHAR}
+                                     OR im.l3_code = #{industryCode,jdbcType=VARCHAR})
+                            </if>
+                        </otherwise>
+                    </choose>
+                )
             </if>
         </where>
     </sql>
 
     <select id="countByFilter" resultType="java.lang.Long">
         SELECT COUNT(*)
-        FROM stock_code_name_v2
+        FROM stock_code_name_v2 c
         <include refid="StockBasicFilter"/>
     </select>
 
-    <!-- 按 ts_code 升序：分页顺序稳定，翻页不会因数据无序出现重复/漏行 -->
-    <select id="selectPage" resultMap="StockCodeNameResultMap">
-        SELECT <include refid="Base_Column_List"/>
-        FROM stock_code_name_v2
+    <!--
+      按 ts_code 升序：分页顺序稳定，翻页不会因数据无序出现重复/漏行。
+      LEFT JOIN stock_industry_member_v2 带出当前申万一/二/三级行业（代码 + 名称）：
+      成分股表一只股票一行（ts_code 不重复），不会放大行数；没有申万归属的股票对应列为 NULL。
+    -->
+    <select id="selectPage" resultMap="StockListResultMap">
+        SELECT <include refid="StockList_Column_List"/>
+        FROM stock_code_name_v2 c
+        LEFT JOIN stock_industry_member_v2 m ON m.ts_code = c.ts_code
         <include refid="StockBasicFilter"/>
-        ORDER BY ts_code ASC
+        ORDER BY c.ts_code ASC
         LIMIT #{offset,jdbcType=INTEGER}, #{limit,jdbcType=INTEGER}
     </select>
 

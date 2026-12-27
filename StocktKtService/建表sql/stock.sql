@@ -11,6 +11,8 @@
 -- 修复方式是重建该表：建临时表 → 迁数据 → RENAME 换名，见 2026-12-07 的处理记录。
 -- ============================================================================
 
+SET NAMES utf8mb4;
+
 
 -- 股票 code 和名称的映射表
 -- 唯一索引 uk_code 是幂等落库（INSERT ... ON DUPLICATE KEY UPDATE）的前提，不能省略，
@@ -688,14 +690,13 @@ DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;
 --                        水位 cursor=TRADE_DATE，data_end_date=区间止（默认今天）
 --   FINANCIAL_INDICATOR  按报告期，一期约 7000 行（宽表）→ 每期 1 条 biz_key=PERIOD:yyyyMMdd
 --                        水位 cursor=END_DATE，data_end_date=最后季末（注意不是今天）
---   SHAREHOLDER_TOTAL    全量：按股票逐只约 5600 次      → 每只 1 条 biz_key=TS:600519.SH
---                        增量：按公告日逐日               → 每天 1 条 biz_key=ANN:yyyyMMdd
---                        水位 cursor=ANN_DATE，data_end_date=公告已覆盖到的日期
---   SHARE_OUT_BONUS      全量：按股票逐只约 5600 次      → 每只 1 条 biz_key=TS:600519.SH
---                        增量：同一窗口双通道（ann_date + imp_ann_date）→ 每天 2 条
---                              biz_key=ANN:yyyyMMdd / IMP:yyyyMMdd
---                        水位 cursor=ANN_DATE，表示「两个通道都覆盖到该公告日」：
---                        同一 (ts_code,end_date,div_proc) 从预案变实施只改 imp_ann_date 不改 ann_date，
+--   SHAREHOLDER_TOTAL    全量（不传日期）：按股票逐只约 5600 次 → 每只 1 条 biz_key=TS:600519.SH，水位=创建当天
+--                        区间更新（传 startDate/endDate）：按公告日每自然日 1 条 biz_key=ANN:yyyyMMdd
+--                        水位 cursor=ANN_DATE，data_end_date=窗口止日（不传日期时为创建当天）
+--   SHARE_OUT_BONUS      全量（不传日期）：按股票逐只约 5600 次 → 每只 1 条 biz_key=TS:600519.SH，水位=创建当天
+--                        区间更新（传 startDate/endDate）：每天 2 条双通道 ANN:yyyyMMdd（ann_date）+ IMP:yyyyMMdd（imp_ann_date）
+--                        水位 cursor=ANN_DATE，表示「两个通道都覆盖到该公告日」：data_end_date=窗口止日
+--                        同一 (ts_code,end_date,div_proc) 从预案变实施可能只改 imp_ann_date 不改 ann_date，
 --                        只扫 ann_date 会漏掉状态推进，所以必须双通道都成功才推进。
 --   扩展新数据域时按同样思路：选「调用次数可控 + 失败重跑粒度合适」的最小单元做明细。
 -- ============================================================================
@@ -711,13 +712,13 @@ CREATE TABLE IF NOT EXISTS `sync_task_v2`
     `task_no`            VARCHAR(40)     NOT NULL COMMENT '业务任务号，唯一；格式如 HLD20261224185000-7F3A（域前缀+时间+随机），重跑/排障凭此查询',
     `task_name`          VARCHAR(128)    NOT NULL COMMENT '任务名称（创建时必填）：给调用方展示/检索用，不参与幂等',
     `task_type`          VARCHAR(32)     NOT NULL COMMENT '数据域：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS',
-    `sync_mode`          VARCHAR(16)     NOT NULL COMMENT '同步模式：FULL 全量 / INCREMENTAL 增量（水位到本次）/ RANGE 指定期间；重跑任务沿用原任务模式',
+    `sync_mode`          VARCHAR(16)     NOT NULL COMMENT '同步模式：FULL 全量 / RANGE 按公告日区间更新（仅股东户数/分红送股传了 startDate/endDate 时）；重跑任务沿用原任务模式',
     `status`             VARCHAR(16)     NOT NULL DEFAULT 'PENDING' COMMENT '任务状态：PENDING 待执行 / RUNNING 执行中 / PAUSED 已暂停（保留未执行明细，可再次开始续跑）/ SUCCESS 全部明细成功或空结果 / PARTIAL_SUCCESS 有成功也有失败 / FAILED 全部失败或任务级异常 / CANCELED 人工取消',
     `idempotency_key`    VARCHAR(128)             DEFAULT NULL COMMENT '幂等键（可空）：定时任务用「数据域:窗口」防重，如 INCREMENTAL:SHAREHOLDER_TOTAL:2026-12-24；手工任务为 NULL',
     `params_json`        JSON                     DEFAULT NULL COMMENT '任务入参快照：创建时的请求口径（lookbackDays / 指定区间等），重跑与审计按此还原，不受后续配置变化影响',
     `data_start_date`    DATE                     DEFAULT NULL COMMENT '业务数据窗口起（含）；FULL 可为空，RANGE 为指定起日，INCREMENTAL 为窗口起点',
     `data_end_date`      DATE                     DEFAULT NULL COMMENT '业务数据窗口止（含），也是水位推进的目标值；指标类填最后报告期末，公告类填覆盖到的公告日，快照类填当天',
-    `advance_checkpoint` TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任务 SUCCESS 后是否推进水位线：FULL/INCREMENTAL=1，RANGE（补历史/指定期间）不改水位=0',
+    `advance_checkpoint` TINYINT UNSIGNED NOT NULL DEFAULT 1 COMMENT '任务 SUCCESS 后是否推进水位线：当前所有任务（FULL / RANGE 区间更新）均为 1，成功后推进到 data_end_date',
     `retry_of_task_id`   BIGINT UNSIGNED          DEFAULT NULL COMMENT '历史字段（旧版新建重跑任务模式用）：现在 retry 在原任务上就地重置，新任务恒为 NULL',
     `detail_count`       INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '明细总数（缓存值，权威值以明细表 COUNT(*) 为准，收尾时重算）',
     `success_count`      INT UNSIGNED    NOT NULL DEFAULT 0 COMMENT '成功明细数（status=SUCCESS，不含 EMPTY）',
@@ -806,3 +807,488 @@ CREATE TABLE IF NOT EXISTS `sync_checkpoint_v2`
     UNIQUE KEY `uk_data_scope` (`data_type`, `scope_key`)
 ) ENGINE = InnoDB
   DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='同步检查点（数据水位线）：每个数据域一条，只进不退';
+
+
+
+-- 利润表（tushare income_vip，单只股票）
+-- 幂等键 (ts_code, end_date, report_type)：一行 = 一只股票一个报告期的一种报表类型。
+-- 同一报告期 tushare 会同时给合并报表(report_type=1)与单季合并(report_type=2)，
+-- 只用 (ts_code, end_date) 做键会把两种口径互相覆盖，所以 report_type 放进唯一键。
+-- report_type / comp_type / end_type 是上游的字符串编码（如 "1" / "3"），用 VARCHAR 原样存；
+-- 数值列一律 DECIMAL(28,6)（金额单位：元），保持上游原值不做换算。
+-- 可空科目按原样写 NULL（非本行业科目恒为空，属业务语义）。
+CREATE TABLE IF NOT EXISTS `stock_income_statement_v2`
+(
+    `id`                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`               VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `ann_date`              DATE                     DEFAULT NULL COMMENT '公告日期，格式 YYYYMMDD',
+    `f_ann_date`            DATE                     DEFAULT NULL COMMENT '实际公告日期，格式 YYYYMMDD',
+    `end_date`              DATE            NOT NULL COMMENT '报告期，格式 YYYYMMDD',
+    `report_type`           VARCHAR(16)     NOT NULL DEFAULT '' COMMENT '报告类型：1 合并报表（累计）/ 2 单季合并；唯一键第三列',
+    `comp_type`          VARCHAR(16)     DEFAULT NULL COMMENT '公司类型：1 一般工商业 / 2 银行 / 3 保险 / 4 证券 / 7 多元金融',
+    `end_type`           VARCHAR(16)     DEFAULT NULL COMMENT '报告期类型',
+    `basic_eps`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '基本每股收益',
+    `diluted_eps`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '稀释每股收益',
+    `total_revenue`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业总收入',
+    `revenue`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业收入',
+    `int_income`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '利息收入',
+    `prem_earned`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '已赚保费',
+    `comm_income`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '手续费及佣金收入',
+    `n_commis_income`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '手续费及佣金净收入',
+    `n_oth_income`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他经营净收益',
+    `n_oth_b_income`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:其他业务净收益',
+    `prem_income`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '保险业务收入',
+    `out_prem`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:分出保费',
+    `une_prem_reser`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取未到期责任准备金',
+    `reins_income`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:分保费收入',
+    `n_sec_tb_income`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '代理买卖证券业务净收入',
+    `n_sec_uw_income`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '证券承销业务净收入',
+    `n_asset_mg_income`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '受托客户资产管理业务净收入',
+    `oth_b_income`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他业务收入',
+    `fv_value_chg_gain`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:公允价值变动净收益',
+    `invest_income`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:投资净收益',
+    `ass_invest_income`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:对联营企业和合营企业的投资收益',
+    `forex_gain`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:汇兑净收益',
+    `total_cogs`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业总成本',
+    `oper_cost`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:营业成本',
+    `int_exp`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:利息支出',
+    `comm_exp`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:手续费及佣金支出',
+    `biz_tax_surchg`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:营业税金及附加',
+    `sell_exp`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:销售费用',
+    `admin_exp`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:管理费用',
+    `fin_exp`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:财务费用',
+    `assets_impair_loss` DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:资产减值损失',
+    `prem_refund`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '退保金',
+    `compens_payout`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '赔付总支出',
+    `reser_insur_liab`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取保险责任准备金',
+    `div_payt`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '保户红利支出',
+    `reins_exp`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '分保费用',
+    `oper_exp`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业支出',
+    `compens_payout_refu`DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:摊回赔付支出',
+    `insur_reser_refu`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:摊回保险责任准备金',
+    `reins_cost_refund`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:摊回分保费用',
+    `other_bus_cost`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他业务成本',
+    `operate_profit`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业利润',
+    `non_oper_income`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:营业外收入',
+    `non_oper_exp`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:营业外支出',
+    `nca_disploss`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:减:非流动资产处置净损失',
+    `total_profit`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '利润总额',
+    `income_tax`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '所得税费用',
+    `n_income`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '净利润(含少数股东损益)',
+    `n_income_attr_p`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '净利润(不含少数股东损益)',
+    `minority_gain`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '少数股东损益',
+    `oth_compr_income`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他综合收益',
+    `t_compr_income`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '综合收益总额',
+    `compr_inc_attr_p`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '归属于母公司(或股东)的综合收益总额',
+    `compr_inc_attr_m_s` DECIMAL(28, 6)  DEFAULT NULL COMMENT '归属于少数股东的综合收益总额',
+    `ebit`               DECIMAL(28, 6)  DEFAULT NULL COMMENT '息税前利润',
+    `ebitda`             DECIMAL(28, 6)  DEFAULT NULL COMMENT '息税折旧摊销前利润',
+    `insurance_exp`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '保险业务支出',
+    `undist_profit`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '年初未分配利润',
+    `distable_profit`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '可分配利润',
+    `rd_exp`             DECIMAL(28, 6)  DEFAULT NULL COMMENT '研发费用',
+    `fin_exp_int_exp`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '财务费用:利息费用',
+    `fin_exp_int_inc`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '财务费用:利息收入',
+    `transfer_surplus_rese`DECIMAL(28, 6)  DEFAULT NULL COMMENT '盈余公积转入',
+    `transfer_housing_imprest`DECIMAL(28, 6)  DEFAULT NULL COMMENT '住房周转金转入',
+    `transfer_oth`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他转入',
+    `adj_lossgain`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '调整以前年度损益',
+    `withdra_legal_surplus`DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取法定盈余公积',
+    `withdra_legal_pubfund`DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取法定公益金',
+    `withdra_biz_devfund`DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取企业发展基金',
+    `withdra_rese_fund`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取储备基金',
+    `withdra_oth_ersu`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '提取任意盈余公积金',
+    `workers_welfare`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '职工奖金福利',
+    `distr_profit_shrhder`DECIMAL(28, 6)  DEFAULT NULL COMMENT '可供股东分配的利润',
+    `prfshare_payable_dvd`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付优先股股利',
+    `comshare_payable_dvd`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付普通股股利',
+    `capit_comstock_div` DECIMAL(28, 6)  DEFAULT NULL COMMENT '转作股本的普通股股利',
+    `net_after_nr_lp_correct`DECIMAL(28, 6)  DEFAULT NULL COMMENT '扣除非经常性损益后的净利润（更正前）（文档标 N，默认不返回）',
+    `credit_impa_loss`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '信用减值损失（文档标 N，默认不返回）',
+    `net_expo_hedging_benefits`DECIMAL(28, 6)  DEFAULT NULL COMMENT '净敞口套期收益（文档标 N，默认不返回）',
+    `oth_impair_loss_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他资产减值损失（文档标 N，默认不返回）',
+    `total_opcost`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '营业总成本（二），口径不含信用减值损失及资产减值损失（文档标 N，默认不返回）',
+    `amodcost_fin_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '以摊余成本计量的金融资产终止确认收益（文档标 N，默认不返回）',
+    `oth_income`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他收益（文档标 N，默认不返回）',
+    `asset_disp_income`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '资产处置收益（文档标 N，默认不返回）',
+    `continued_net_profit`DECIMAL(28, 6)  DEFAULT NULL COMMENT '持续经营净利润（文档标 N，默认不返回）',
+    `end_net_profit`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '终止经营净利润（文档标 N，默认不返回）',
+    `update_flag`        VARCHAR(16)     DEFAULT NULL COMMENT '更新标识：1 最新，0 修正前',
+    `created_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_report` (`ts_code`, `end_date`, `report_type`),
+    -- 按报告期筛全市场（选股/对比用）
+    KEY `idx_end_date` (`end_date`),
+    -- 按公告日筛（公告日区间同步/查最新披露）
+    KEY `idx_ann_date` (`ann_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='利润表 v2（tushare income_vip，一期一种报表类型一行）';
+
+
+-- 资产负债表（tushare balancesheet_vip，单只股票）
+-- 幂等键 (ts_code, end_date, report_type)：一行 = 一只股票一个报告期的一种报表类型。
+-- 同一报告期 tushare 会同时给合并报表(report_type=1)与单季合并(report_type=2)，
+-- 只用 (ts_code, end_date) 做键会把两种口径互相覆盖，所以 report_type 放进唯一键。
+-- report_type / comp_type / end_type 是上游的字符串编码（如 "1" / "3"），用 VARCHAR 原样存；
+-- 数值列一律 DECIMAL(28,6)（金额单位：元），保持上游原值不做换算。
+-- 可空科目按原样写 NULL（非本行业科目恒为空，属业务语义）。
+CREATE TABLE IF NOT EXISTS `stock_balance_sheet_v2`
+(
+    `id`                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`               VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `ann_date`              DATE                     DEFAULT NULL COMMENT '公告日期',
+    `f_ann_date`            DATE                     DEFAULT NULL COMMENT '实际公告日期',
+    `end_date`              DATE            NOT NULL COMMENT '报告期',
+    `report_type`           VARCHAR(16)     NOT NULL DEFAULT '' COMMENT '报表类型：1 合并报表 / 2 单季合并；唯一键第三列',
+    `comp_type`          VARCHAR(16)     DEFAULT NULL COMMENT '公司类型（1一般工商业2银行3保险4证券7多元金融）',
+    `end_type`           VARCHAR(16)     DEFAULT NULL COMMENT '报告期类型',
+    `total_share`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '期末总股本（股）',
+    `cap_rese`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '资本公积金',
+    `undistr_porfit`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '未分配利润',
+    `surplus_rese`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '盈余公积金',
+    `special_rese`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '专项储备',
+    `money_cap`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '货币资金',
+    `trad_asset`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '交易性金融资产',
+    `notes_receiv`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收票据',
+    `accounts_receiv`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收账款',
+    `oth_receiv`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他应收款',
+    `prepayment`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '预付款项',
+    `div_receiv`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收股利',
+    `int_receiv`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收利息',
+    `inventories`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '存货',
+    `amor_exp`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '待摊费用',
+    `nca_within_1y`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '一年内到期的非流动资产',
+    `sett_rsrv`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '结算备付金',
+    `loanto_oth_bank_fi` DECIMAL(28, 6)  DEFAULT NULL COMMENT '拆出资金',
+    `premium_receiv`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收保费',
+    `reinsur_receiv`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保账款',
+    `reinsur_res_receiv` DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保合同准备金',
+    `pur_resale_fa`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '买入返售金融资产',
+    `oth_cur_assets`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他流动资产',
+    `total_cur_assets`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '流动资产合计',
+    `fa_avail_for_sale`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '可供出售金融资产',
+    `htm_invest`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '持有至到期投资',
+    `lt_eqt_invest`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期股权投资',
+    `invest_real_estate` DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资性房地产',
+    `time_deposits`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '定期存款',
+    `oth_assets`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他资产',
+    `lt_rec`             DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期应收款',
+    `fix_assets`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '固定资产',
+    `cip`                DECIMAL(28, 6)  DEFAULT NULL COMMENT '在建工程',
+    `const_materials`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '工程物资',
+    `fixed_assets_disp`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '固定资产清理',
+    `produc_bio_assets`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '生产性生物资产',
+    `oil_and_gas_assets` DECIMAL(28, 6)  DEFAULT NULL COMMENT '油气资产',
+    `intan_assets`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '无形资产',
+    `r_and_d`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '研发支出',
+    `goodwill`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '商誉',
+    `lt_amor_exp`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期待摊费用',
+    `defer_tax_assets`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延所得税资产',
+    `decr_in_disbur`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '发放贷款及垫款',
+    `oth_nca`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他非流动资产',
+    `total_nca`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '非流动资产合计',
+    `cash_reser_cb`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '现金及存放中央银行款项',
+    `depos_in_oth_bfi`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '存放同业和其它金融机构款项',
+    `prec_metals`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '贵金属',
+    `deriv_assets`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '衍生金融资产',
+    `rr_reins_une_prem`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保未到期责任准备金',
+    `rr_reins_outstd_cla`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保未决赔款准备金',
+    `rr_reins_lins_liab` DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保寿险责任准备金',
+    `rr_reins_lthins_liab`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收分保长期健康险责任准备金',
+    `refund_depos`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '存出保证金',
+    `ph_pledge_loans`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '保户质押贷款',
+    `refund_cap_depos`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '存出资本保证金',
+    `indep_acct_assets`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '独立账户资产',
+    `client_depos`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中：客户资金存款',
+    `client_prov`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中：客户备付金',
+    `transac_seat_fee`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:交易席位费',
+    `invest_as_receiv`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收款项类投资',
+    `total_assets`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '资产总计',
+    `lt_borr`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期借款',
+    `st_borr`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '短期借款',
+    `cb_borr`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '向中央银行借款',
+    `depos_ib_deposits`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '吸收存款及同业存放',
+    `loan_oth_bank`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '拆入资金',
+    `trading_fl`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '交易性金融负债',
+    `notes_payable`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付票据',
+    `acct_payable`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付账款',
+    `adv_receipts`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '预收款项',
+    `sold_for_repur_fa`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '卖出回购金融资产款',
+    `comm_payable`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付手续费及佣金',
+    `payroll_payable`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付职工薪酬',
+    `taxes_payable`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '应交税费',
+    `int_payable`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付利息',
+    `div_payable`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付股利',
+    `oth_payable`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他应付款',
+    `acc_exp`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '预提费用',
+    `deferred_inc`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延收益',
+    `st_bonds_payable`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付短期债券',
+    `payable_to_reinsurer`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付分保账款',
+    `rsrv_insur_cont`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '保险合同准备金',
+    `acting_trading_sec` DECIMAL(28, 6)  DEFAULT NULL COMMENT '代理买卖证券款',
+    `acting_uw_sec`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '代理承销证券款',
+    `non_cur_liab_due_1y`DECIMAL(28, 6)  DEFAULT NULL COMMENT '一年内到期的非流动负债',
+    `oth_cur_liab`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他流动负债',
+    `total_cur_liab`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '流动负债合计',
+    `bond_payable`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付债券',
+    `lt_payable`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期应付款',
+    `specific_payables`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '专项应付款',
+    `estimated_liab`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '预计负债',
+    `defer_tax_liab`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延所得税负债',
+    `defer_inc_non_cur_liab`DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延收益-非流动负债',
+    `oth_ncl`            DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他非流动负债',
+    `total_ncl`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '非流动负债合计',
+    `depos_oth_bfi`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '同业和其它金融机构存放款项',
+    `deriv_liab`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '衍生金融负债',
+    `depos`              DECIMAL(28, 6)  DEFAULT NULL COMMENT '吸收存款',
+    `agency_bus_liab`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '代理业务负债',
+    `oth_liab`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他负债',
+    `prem_receiv_adva`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '预收保费',
+    `depos_received`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '存入保证金',
+    `ph_invest`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '保户储金及投资款',
+    `reser_une_prem`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '未到期责任准备金',
+    `reser_outstd_claims`DECIMAL(28, 6)  DEFAULT NULL COMMENT '未决赔款准备金',
+    `reser_lins_liab`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '寿险责任准备金',
+    `reser_lthins_liab`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期健康险责任准备金',
+    `indept_acc_liab`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '独立账户负债',
+    `pledge_borr`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:质押借款',
+    `indem_payable`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付赔付款',
+    `policy_div_payable` DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付保单红利',
+    `total_liab`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '负债合计',
+    `treasury_share`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:库存股',
+    `ordin_risk_reser`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '一般风险准备',
+    `forex_differ`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '外币报表折算差额',
+    `invest_loss_unconf` DECIMAL(28, 6)  DEFAULT NULL COMMENT '未确认的投资损失',
+    `minority_int`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '少数股东权益',
+    `total_hldr_eqy_exc_min_int`DECIMAL(28, 6)  DEFAULT NULL COMMENT '股东权益合计(不含少数股东权益)',
+    `total_hldr_eqy_inc_min_int`DECIMAL(28, 6)  DEFAULT NULL COMMENT '股东权益合计(含少数股东权益)',
+    `total_liab_hldr_eqy`DECIMAL(28, 6)  DEFAULT NULL COMMENT '负债及股东权益总计',
+    `lt_payroll_payable` DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期应付职工薪酬',
+    `oth_comp_income`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他综合收益',
+    `oth_eqt_tools`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他权益工具',
+    `oth_eqt_tools_p_shr`DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他权益工具(优先股)',
+    `lending_funds`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '融出资金',
+    `acc_receivable`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收款项',
+    `st_fin_payable`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付短期融资款',
+    `payables`           DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付款项',
+    `hfs_assets`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '持有待售的资产',
+    `hfs_sales`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '持有待售的负债',
+    `cost_fin_assets`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '以摊余成本计量的金融资产',
+    `fair_value_fin_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '以公允价值计量且其变动计入其他综合收益的金融资产',
+    `cip_total`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '在建工程(合计)(元)',
+    `oth_pay_total`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他应付款(合计)(元)',
+    `long_pay_total`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期应付款(合计)(元)',
+    `debt_invest`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '债权投资(元)',
+    `oth_debt_invest`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他债权投资(元)',
+    `oth_eq_invest`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他权益工具投资(元)（文档标 N，默认不返回）',
+    `oth_illiq_fin_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他非流动金融资产(元)（文档标 N，默认不返回）',
+    `oth_eq_ppbond`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他权益工具:永续债(元)（文档标 N，默认不返回）',
+    `receiv_financing`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收款项融资（文档标 N，默认不返回）',
+    `use_right_assets`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '使用权资产（文档标 N，默认不返回）',
+    `lease_liab`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '租赁负债（文档标 N，默认不返回）',
+    `contract_assets`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '合同资产',
+    `contract_liab`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '合同负债',
+    `accounts_receiv_bill`DECIMAL(28, 6)  DEFAULT NULL COMMENT '应收票据及应收账款',
+    `accounts_pay`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '应付票据及应付账款',
+    `oth_rcv_total`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他应收款(合计)（元）',
+    `fix_assets_total`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '固定资产(合计)(元)',
+    `update_flag`        VARCHAR(16)     DEFAULT NULL COMMENT '更新标识：1 最新，0 修正前',
+    `created_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_report` (`ts_code`, `end_date`, `report_type`),
+    -- 按报告期筛全市场（选股/对比用）
+    KEY `idx_end_date` (`end_date`),
+    -- 按公告日筛（公告日区间同步/查最新披露）
+    KEY `idx_ann_date` (`ann_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='资产负债表 v2（tushare balancesheet_vip，一期一种报表类型一行）';
+
+
+-- 现金流量表（tushare cashflow_vip，单只股票）
+-- 幂等键 (ts_code, end_date, report_type)：一行 = 一只股票一个报告期的一种报表类型。
+-- 同一报告期 tushare 会同时给合并报表(report_type=1)与单季合并(report_type=2)，
+-- 只用 (ts_code, end_date) 做键会把两种口径互相覆盖，所以 report_type 放进唯一键。
+-- report_type / comp_type / end_type 是上游的字符串编码（如 "1" / "3"），用 VARCHAR 原样存；
+-- 数值列一律 DECIMAL(28,6)（金额单位：元），保持上游原值不做换算。
+-- 可空科目按原样写 NULL（非本行业科目恒为空，属业务语义）。
+CREATE TABLE IF NOT EXISTS `stock_cashflow_statement_v2`
+(
+    `id`                    BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`               VARCHAR(16)     NOT NULL COMMENT 'TS 代码，如 600519.SH',
+    `ann_date`              DATE                     DEFAULT NULL COMMENT '公告日期',
+    `f_ann_date`            DATE                     DEFAULT NULL COMMENT '实际公告日期',
+    `end_date`              DATE            NOT NULL COMMENT '报告期',
+    `comp_type`          VARCHAR(16)     DEFAULT NULL COMMENT '公司类型(1一般工商业2银行3保险4证券7多元金融)',
+    `report_type`           VARCHAR(16)     NOT NULL DEFAULT '' COMMENT '报表类型：1 合并报表 / 2 单季合并；唯一键第三列',
+    `end_type`           VARCHAR(16)     DEFAULT NULL COMMENT '报告期类型',
+    `net_profit`         DECIMAL(28, 6)  DEFAULT NULL COMMENT '净利润',
+    `finan_exp`          DECIMAL(28, 6)  DEFAULT NULL COMMENT '财务费用',
+    `c_fr_sale_sg`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '销售商品、提供劳务收到的现金',
+    `recp_tax_rends`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到的税费返还',
+    `n_depos_incr_fi`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '客户存款和同业存放款项净增加额',
+    `n_incr_loans_cb`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '向中央银行借款净增加额',
+    `n_inc_borr_oth_fi`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '向其他金融机构拆入资金净增加额',
+    `prem_fr_orig_contr` DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到原保险合同保费取得的现金',
+    `n_incr_insured_dep` DECIMAL(28, 6)  DEFAULT NULL COMMENT '保户储金净增加额',
+    `n_reinsur_prem`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到再保业务现金净额',
+    `n_incr_disp_tfa`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '处置交易性金融资产净增加额',
+    `ifc_cash_incr`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '收取利息和手续费净增加额',
+    `n_incr_disp_faas`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '处置可供出售金融资产净增加额',
+    `n_incr_loans_oth_bank`DECIMAL(28, 6)  DEFAULT NULL COMMENT '拆入资金净增加额',
+    `n_cap_incr_repur`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '回购业务资金净增加额',
+    `c_fr_oth_operate_a` DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到其他与经营活动有关的现金',
+    `c_inf_fr_operate_a` DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营活动现金流入小计',
+    `c_paid_goods_s`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '购买商品、接受劳务支付的现金',
+    `c_paid_to_for_empl` DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付给职工以及为职工支付的现金',
+    `c_paid_for_taxes`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付的各项税费',
+    `n_incr_clt_loan_adv`DECIMAL(28, 6)  DEFAULT NULL COMMENT '客户贷款及垫款净增加额',
+    `n_incr_dep_cbob`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '存放央行和同业款项净增加额',
+    `c_pay_claims_orig_inco`DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付原保险合同赔付款项的现金',
+    `pay_handling_chrg`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付手续费的现金',
+    `pay_comm_insur_plcy`DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付保单红利的现金',
+    `oth_cash_pay_oper_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付其他与经营活动有关的现金',
+    `st_cash_out_act`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营活动现金流出小计',
+    `n_cashflow_act`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营活动产生的现金流量净额',
+    `oth_recp_ral_inv_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到其他与投资活动有关的现金',
+    `c_disp_withdrwl_invest`DECIMAL(28, 6)  DEFAULT NULL COMMENT '收回投资收到的现金',
+    `c_recp_return_invest`DECIMAL(28, 6)  DEFAULT NULL COMMENT '取得投资收益收到的现金',
+    `n_recp_disp_fiolta` DECIMAL(28, 6)  DEFAULT NULL COMMENT '处置固定资产、无形资产和其他长期资产收回的现金净额',
+    `n_recp_disp_sobu`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '处置子公司及其他营业单位收到的现金净额',
+    `stot_inflows_inv_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资活动现金流入小计',
+    `c_pay_acq_const_fiolta`DECIMAL(28, 6)  DEFAULT NULL COMMENT '购建固定资产、无形资产和其他长期资产支付的现金',
+    `c_paid_invest`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资支付的现金',
+    `n_disp_subs_oth_biz`DECIMAL(28, 6)  DEFAULT NULL COMMENT '取得子公司及其他营业单位支付的现金净额',
+    `oth_pay_ral_inv_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付其他与投资活动有关的现金',
+    `n_incr_pledge_loan` DECIMAL(28, 6)  DEFAULT NULL COMMENT '质押贷款净增加额',
+    `stot_out_inv_act`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资活动现金流出小计',
+    `n_cashflow_inv_act` DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资活动产生的现金流量净额',
+    `c_recp_borrow`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '取得借款收到的现金',
+    `proc_issue_bonds`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '发行债券收到的现金',
+    `oth_cash_recp_ral_fnc_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '收到其他与筹资活动有关的现金',
+    `stot_cash_in_fnc_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '筹资活动现金流入小计',
+    `free_cashflow`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '企业自由现金流量',
+    `c_prepay_amt_borr`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '偿还债务支付的现金',
+    `c_pay_dist_dpcp_int_exp`DECIMAL(28, 6)  DEFAULT NULL COMMENT '分配股利、利润或偿付利息支付的现金',
+    `incl_dvd_profit_paid_sc_ms`DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:子公司支付给少数股东的股利、利润',
+    `oth_cashpay_ral_fnc_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '支付其他与筹资活动有关的现金',
+    `stot_cashout_fnc_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '筹资活动现金流出小计',
+    `n_cash_flows_fnc_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '筹资活动产生的现金流量净额',
+    `eff_fx_flu_cash`    DECIMAL(28, 6)  DEFAULT NULL COMMENT '汇率变动对现金的影响',
+    `n_incr_cash_cash_equ`DECIMAL(28, 6)  DEFAULT NULL COMMENT '现金及现金等价物净增加额',
+    `c_cash_equ_beg_period`DECIMAL(28, 6)  DEFAULT NULL COMMENT '期初现金及现金等价物余额',
+    `c_cash_equ_end_period`DECIMAL(28, 6)  DEFAULT NULL COMMENT '期末现金及现金等价物余额',
+    `c_recp_cap_contrib` DECIMAL(28, 6)  DEFAULT NULL COMMENT '吸收投资收到的现金',
+    `incl_cash_rec_saims`DECIMAL(28, 6)  DEFAULT NULL COMMENT '其中:子公司吸收少数股东投资收到的现金',
+    `uncon_invest_loss`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '未确认投资损失',
+    `prov_depr_assets`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:资产减值准备',
+    `depr_fa_coga_dpba`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '固定资产折旧、油气资产折耗、生产性生物资产折旧',
+    `amort_intang_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '无形资产摊销',
+    `lt_amort_deferred_exp`DECIMAL(28, 6)  DEFAULT NULL COMMENT '长期待摊费用摊销',
+    `decr_deferred_exp`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '待摊费用减少',
+    `incr_acc_exp`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '预提费用增加',
+    `loss_disp_fiolta`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '处置固定、无形资产和其他长期资产的损失',
+    `loss_scr_fa`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '固定资产报废损失',
+    `loss_fv_chg`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '公允价值变动损失',
+    `invest_loss`        DECIMAL(28, 6)  DEFAULT NULL COMMENT '投资损失',
+    `decr_def_inc_tax_assets`DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延所得税资产减少',
+    `incr_def_inc_tax_liab`DECIMAL(28, 6)  DEFAULT NULL COMMENT '递延所得税负债增加',
+    `decr_inventories`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '存货的减少',
+    `decr_oper_payable`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营性应收项目的减少',
+    `incr_oper_payable`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营性应付项目的增加',
+    `others`             DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他',
+    `im_net_cashflow_oper_act`DECIMAL(28, 6)  DEFAULT NULL COMMENT '经营活动产生的现金流量净额(间接法)',
+    `conv_debt_into_cap` DECIMAL(28, 6)  DEFAULT NULL COMMENT '债务转为资本',
+    `conv_copbonds_due_within_1y`DECIMAL(28, 6)  DEFAULT NULL COMMENT '一年内到期的可转换公司债券',
+    `fa_fnc_leases`      DECIMAL(28, 6)  DEFAULT NULL COMMENT '融资租入固定资产',
+    `im_n_incr_cash_equ` DECIMAL(28, 6)  DEFAULT NULL COMMENT '现金及现金等价物净增加额(间接法)',
+    `net_dism_capital_add`DECIMAL(28, 6)  DEFAULT NULL COMMENT '拆出资金净增加额',
+    `net_cash_rece_sec`  DECIMAL(28, 6)  DEFAULT NULL COMMENT '代理买卖证券收到的现金净额(元)',
+    `credit_impa_loss`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '信用减值损失',
+    `use_right_asset_dep`DECIMAL(28, 6)  DEFAULT NULL COMMENT '使用权资产折旧',
+    `oth_loss_asset`     DECIMAL(28, 6)  DEFAULT NULL COMMENT '其他资产减值损失',
+    `end_bal_cash`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '现金的期末余额',
+    `beg_bal_cash`       DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:现金的期初余额',
+    `end_bal_cash_equ`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '加:现金等价物的期末余额',
+    `beg_bal_cash_equ`   DECIMAL(28, 6)  DEFAULT NULL COMMENT '减:现金等价物的期初余额',
+    `update_flag`        VARCHAR(16)     DEFAULT NULL COMMENT '更新标志(1最新）',
+    `created_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`            DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_ts_code_end_report` (`ts_code`, `end_date`, `report_type`),
+    -- 按报告期筛全市场（选股/对比用）
+    KEY `idx_end_date` (`end_date`),
+    -- 按公告日筛（公告日区间同步/查最新披露）
+    KEY `idx_ann_date` (`ann_date`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='现金流量表 v2（tushare cashflow_vip，一期一种报表类型一行）';
+
+
+-- ============================================================================
+-- 申万行业 v2（两张表）：行业分类树 + 当前成分股
+--
+-- 数据来源（三方爬虫服务）：
+--   GET /api/v2/stocks/get-industry-classify（tushare index_classify，一行 = 一个申万行业节点 L1/L2/L3）
+--   GET /api/v2/stocks/get-industry-member（tushare index_member_all，固定 is_new=Y 只取当前最新归属）
+--
+-- 同步语义：两类都是一次全量快照（任务类型 INDUSTRY_CLASSIFY / INDUSTRY_MEMBER，各 1 条明细 ALL），
+-- 写入策略是「同一事务内整表替换（DELETE + 批量 INSERT）」：上游给的是当前快照，
+-- 旧节点/已调出的成分不会出现在本次结果里，纯 upsert 会残留过期数据，全量替换保证表内 = 上游当前快照。
+-- 快照任务不推进 sync_checkpoint_v2 水位（一次拉全，不需要增量）。
+--
+-- 行业分类表按 index_code 唯一（上游 index_classify 的主键口径）；
+-- parent_code 存父级行业的 index_code（如 L2 的 parent_code = 上级 L1 的 index_code），一级行业为空。
+-- 成分股表只存 is_new=Y 的当前归属（每只股票的正常情况是一行，含一/二/三级行业代码与名称）；
+-- 历史归属（is_new=N）不落库 —— 不传 is_new 的全量历史可能超过上游单次 10000 行上限被截断。
+-- ============================================================================
+
+-- 申万行业分类 v2：一行 = 一个行业节点（L1 一级 / L2 二级 / L3 三级）
+CREATE TABLE IF NOT EXISTS `stock_industry_classify_v2`
+(
+    `id`            BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `index_code`    VARCHAR(16)     NOT NULL COMMENT '指数代码，行业唯一标识，如 801010.SI',
+    `industry_code` VARCHAR(16)              DEFAULT NULL COMMENT '行业代码，如 110000',
+    `industry_name` VARCHAR(64)     NOT NULL COMMENT '行业名称，如 农林牧渔',
+    `level`         VARCHAR(4)      NOT NULL COMMENT '行业分级：L1 一级 / L2 二级 / L3 三级',
+    `parent_code`   VARCHAR(16)              DEFAULT NULL COMMENT '父级行业代码（上级行业的 index_code；一级行业为空）',
+    `is_pub`        VARCHAR(4)               DEFAULT NULL COMMENT '是否发布：Y 是 / N 否',
+    `created_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at`    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    UNIQUE KEY `uk_index_code` (`index_code`),
+    -- 按分级查（一级 / 二级 / 三级）
+    KEY `idx_level` (`level`),
+    -- 查某行业的下一级分类（parent_code = 上级 index_code）
+    KEY `idx_parent_code` (`parent_code`),
+    -- 层级 + 父级组合过滤（如 level=L2&parentCode=801010.SI）
+    KEY `idx_level_parent` (`level`, `parent_code`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='申万行业分类 v2（tushare index_classify，一行一个行业节点）';
+
+-- 申万行业成分股 v2：一行 = 一只股票当前的最新申万行业归属（含一/二/三级行业）
+CREATE TABLE IF NOT EXISTS `stock_industry_member_v2`
+(
+    `id`         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT COMMENT '主键',
+    `ts_code`    VARCHAR(16)     NOT NULL COMMENT '股票代码，如 600519.SH',
+    `name`       VARCHAR(64)              DEFAULT NULL COMMENT '股票名称',
+    `l1_code`    VARCHAR(16)              DEFAULT NULL COMMENT '申万一级行业代码，如 801010.SI',
+    `l1_name`    VARCHAR(64)              DEFAULT NULL COMMENT '申万一级行业名称',
+    `l2_code`    VARCHAR(16)              DEFAULT NULL COMMENT '申万二级行业代码',
+    `l2_name`    VARCHAR(64)              DEFAULT NULL COMMENT '申万二级行业名称',
+    `l3_code`    VARCHAR(16)              DEFAULT NULL COMMENT '申万三级行业代码',
+    `l3_name`    VARCHAR(64)              DEFAULT NULL COMMENT '申万三级行业名称',
+    `in_date`    VARCHAR(8)               DEFAULT NULL COMMENT '纳入日期，原始格式 YYYYMMDD',
+    `out_date`   VARCHAR(8)               DEFAULT NULL COMMENT '剔除日期，原始格式 YYYYMMDD（当前成分为空）',
+    `is_new`     VARCHAR(4)               DEFAULT NULL COMMENT '是否最新：Y 是 / N 否（本表只同步 is_new=Y）',
+    `created_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
+    `updated_at` DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
+    PRIMARY KEY (`id`),
+    -- 按股票代码反查行业
+    KEY `idx_ts_code` (`ts_code`),
+    -- 按一/二/三级行业查个股
+    KEY `idx_l1_code` (`l1_code`),
+    KEY `idx_l2_code` (`l2_code`),
+    KEY `idx_l3_code` (`l3_code`)
+) ENGINE = InnoDB
+  DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci COMMENT ='申万行业成分股 v2（tushare index_member_all，is_new=Y 当前归属快照）';

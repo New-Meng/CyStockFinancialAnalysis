@@ -1,0 +1,255 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN"
+        "http://mybatis.org/dtd/mybatis-3-mapper.dtd">
+
+<!--
+  namespace 必须等于 Mapper 接口的全限定名（reptilecallv2 包）。
+  本文件由 mybatis.mapper-locations=classpath:mappers/**/*.xml 扫描加载。
+-->
+<mapper namespace="com.example.StocktKtService.mybatis.mapper.reptilecallv2.StockCashflowStatementMapper">
+
+    <!--
+      幂等键 uk_ts_code_end_report = (ts_code, end_date, report_type)：
+      一只股票一个报告期的一种报表类型一行（合并报表 1 / 单季合并 2 各占一行，互不覆盖）。
+
+      列清单与 VALUES 占位符必须一一对应（数值列较多，改字段时两边一起改，数量对不上会直接报
+      Column count doesn't match value count）。
+
+      可空列显式写 jdbcType：项目没开 jdbcTypeForNull，不写的话 MyBatis 在 null 上
+      会退化成 JdbcType.OTHER，MySQL 驱动可能直接报错。
+
+      ON DUPLICATE KEY UPDATE 刻意不更新 ts_code / end_date / report_type —— 它们是唯一键，
+      冲突时值必然相同。报表科目空值按原样写入 NULL（覆盖旧值），与「原样落库」口径一致。
+    -->
+    <insert id="upsertBatch">
+        INSERT INTO stock_cashflow_statement_v2
+        (        ts_code, ann_date, f_ann_date, end_date, comp_type, report_type, end_type, net_profit, finan_exp, c_fr_sale_sg,
+        recp_tax_rends, n_depos_incr_fi, n_incr_loans_cb, n_inc_borr_oth_fi, prem_fr_orig_contr, n_incr_insured_dep, n_reinsur_prem, n_incr_disp_tfa, ifc_cash_incr, n_incr_disp_faas,
+        n_incr_loans_oth_bank, n_cap_incr_repur, c_fr_oth_operate_a, c_inf_fr_operate_a, c_paid_goods_s, c_paid_to_for_empl, c_paid_for_taxes, n_incr_clt_loan_adv, n_incr_dep_cbob, c_pay_claims_orig_inco,
+        pay_handling_chrg, pay_comm_insur_plcy, oth_cash_pay_oper_act, st_cash_out_act, n_cashflow_act, oth_recp_ral_inv_act, c_disp_withdrwl_invest, c_recp_return_invest, n_recp_disp_fiolta, n_recp_disp_sobu,
+        stot_inflows_inv_act, c_pay_acq_const_fiolta, c_paid_invest, n_disp_subs_oth_biz, oth_pay_ral_inv_act, n_incr_pledge_loan, stot_out_inv_act, n_cashflow_inv_act, c_recp_borrow, proc_issue_bonds,
+        oth_cash_recp_ral_fnc_act, stot_cash_in_fnc_act, free_cashflow, c_prepay_amt_borr, c_pay_dist_dpcp_int_exp, incl_dvd_profit_paid_sc_ms, oth_cashpay_ral_fnc_act, stot_cashout_fnc_act, n_cash_flows_fnc_act, eff_fx_flu_cash,
+        n_incr_cash_cash_equ, c_cash_equ_beg_period, c_cash_equ_end_period, c_recp_cap_contrib, incl_cash_rec_saims, uncon_invest_loss, prov_depr_assets, depr_fa_coga_dpba, amort_intang_assets, lt_amort_deferred_exp,
+        decr_deferred_exp, incr_acc_exp, loss_disp_fiolta, loss_scr_fa, loss_fv_chg, invest_loss, decr_def_inc_tax_assets, incr_def_inc_tax_liab, decr_inventories, decr_oper_payable,
+        incr_oper_payable, others, im_net_cashflow_oper_act, conv_debt_into_cap, conv_copbonds_due_within_1y, fa_fnc_leases, im_n_incr_cash_equ, net_dism_capital_add, net_cash_rece_sec, credit_impa_loss,
+        use_right_asset_dep, oth_loss_asset, end_bal_cash, beg_bal_cash, end_bal_cash_equ, beg_bal_cash_equ, update_flag)
+        VALUES
+        <foreach collection="list" item="it" separator=",">
+            (
+             #{it.tsCode,jdbcType=VARCHAR},
+             #{it.annDate,jdbcType=DATE},
+             #{it.fAnnDate,jdbcType=DATE},
+             #{it.endDate,jdbcType=DATE},
+             #{it.compType,jdbcType=VARCHAR},
+             #{it.reportType,jdbcType=VARCHAR},
+             #{it.endType,jdbcType=VARCHAR},
+             #{it.netProfit,jdbcType=DECIMAL},
+             #{it.finanExp,jdbcType=DECIMAL},
+             #{it.cFrSaleSg,jdbcType=DECIMAL},
+             #{it.recpTaxRends,jdbcType=DECIMAL},
+             #{it.nDeposIncrFi,jdbcType=DECIMAL},
+             #{it.nIncrLoansCb,jdbcType=DECIMAL},
+             #{it.nIncBorrOthFi,jdbcType=DECIMAL},
+             #{it.premFrOrigContr,jdbcType=DECIMAL},
+             #{it.nIncrInsuredDep,jdbcType=DECIMAL},
+             #{it.nReinsurPrem,jdbcType=DECIMAL},
+             #{it.nIncrDispTfa,jdbcType=DECIMAL},
+             #{it.ifcCashIncr,jdbcType=DECIMAL},
+             #{it.nIncrDispFaas,jdbcType=DECIMAL},
+             #{it.nIncrLoansOthBank,jdbcType=DECIMAL},
+             #{it.nCapIncrRepur,jdbcType=DECIMAL},
+             #{it.cFrOthOperateA,jdbcType=DECIMAL},
+             #{it.cInfFrOperateA,jdbcType=DECIMAL},
+             #{it.cPaidGoodsS,jdbcType=DECIMAL},
+             #{it.cPaidToForEmpl,jdbcType=DECIMAL},
+             #{it.cPaidForTaxes,jdbcType=DECIMAL},
+             #{it.nIncrCltLoanAdv,jdbcType=DECIMAL},
+             #{it.nIncrDepCbob,jdbcType=DECIMAL},
+             #{it.cPayClaimsOrigInco,jdbcType=DECIMAL},
+             #{it.payHandlingChrg,jdbcType=DECIMAL},
+             #{it.payCommInsurPlcy,jdbcType=DECIMAL},
+             #{it.othCashPayOperAct,jdbcType=DECIMAL},
+             #{it.stCashOutAct,jdbcType=DECIMAL},
+             #{it.nCashflowAct,jdbcType=DECIMAL},
+             #{it.othRecpRalInvAct,jdbcType=DECIMAL},
+             #{it.cDispWithdrwlInvest,jdbcType=DECIMAL},
+             #{it.cRecpReturnInvest,jdbcType=DECIMAL},
+             #{it.nRecpDispFiolta,jdbcType=DECIMAL},
+             #{it.nRecpDispSobu,jdbcType=DECIMAL},
+             #{it.stotInflowsInvAct,jdbcType=DECIMAL},
+             #{it.cPayAcqConstFiolta,jdbcType=DECIMAL},
+             #{it.cPaidInvest,jdbcType=DECIMAL},
+             #{it.nDispSubsOthBiz,jdbcType=DECIMAL},
+             #{it.othPayRalInvAct,jdbcType=DECIMAL},
+             #{it.nIncrPledgeLoan,jdbcType=DECIMAL},
+             #{it.stotOutInvAct,jdbcType=DECIMAL},
+             #{it.nCashflowInvAct,jdbcType=DECIMAL},
+             #{it.cRecpBorrow,jdbcType=DECIMAL},
+             #{it.procIssueBonds,jdbcType=DECIMAL},
+             #{it.othCashRecpRalFncAct,jdbcType=DECIMAL},
+             #{it.stotCashInFncAct,jdbcType=DECIMAL},
+             #{it.freeCashflow,jdbcType=DECIMAL},
+             #{it.cPrepayAmtBorr,jdbcType=DECIMAL},
+             #{it.cPayDistDpcpIntExp,jdbcType=DECIMAL},
+             #{it.inclDvdProfitPaidScMs,jdbcType=DECIMAL},
+             #{it.othCashpayRalFncAct,jdbcType=DECIMAL},
+             #{it.stotCashoutFncAct,jdbcType=DECIMAL},
+             #{it.nCashFlowsFncAct,jdbcType=DECIMAL},
+             #{it.effFxFluCash,jdbcType=DECIMAL},
+             #{it.nIncrCashCashEqu,jdbcType=DECIMAL},
+             #{it.cCashEquBegPeriod,jdbcType=DECIMAL},
+             #{it.cCashEquEndPeriod,jdbcType=DECIMAL},
+             #{it.cRecpCapContrib,jdbcType=DECIMAL},
+             #{it.inclCashRecSaims,jdbcType=DECIMAL},
+             #{it.unconInvestLoss,jdbcType=DECIMAL},
+             #{it.provDeprAssets,jdbcType=DECIMAL},
+             #{it.deprFaCogaDpba,jdbcType=DECIMAL},
+             #{it.amortIntangAssets,jdbcType=DECIMAL},
+             #{it.ltAmortDeferredExp,jdbcType=DECIMAL},
+             #{it.decrDeferredExp,jdbcType=DECIMAL},
+             #{it.incrAccExp,jdbcType=DECIMAL},
+             #{it.lossDispFiolta,jdbcType=DECIMAL},
+             #{it.lossScrFa,jdbcType=DECIMAL},
+             #{it.lossFvChg,jdbcType=DECIMAL},
+             #{it.investLoss,jdbcType=DECIMAL},
+             #{it.decrDefIncTaxAssets,jdbcType=DECIMAL},
+             #{it.incrDefIncTaxLiab,jdbcType=DECIMAL},
+             #{it.decrInventories,jdbcType=DECIMAL},
+             #{it.decrOperPayable,jdbcType=DECIMAL},
+             #{it.incrOperPayable,jdbcType=DECIMAL},
+             #{it.others,jdbcType=DECIMAL},
+             #{it.imNetCashflowOperAct,jdbcType=DECIMAL},
+             #{it.convDebtIntoCap,jdbcType=DECIMAL},
+             #{it.convCopbondsDueWithin1y,jdbcType=DECIMAL},
+             #{it.faFncLeases,jdbcType=DECIMAL},
+             #{it.imNIncrCashEqu,jdbcType=DECIMAL},
+             #{it.netDismCapitalAdd,jdbcType=DECIMAL},
+             #{it.netCashReceSec,jdbcType=DECIMAL},
+             #{it.creditImpaLoss,jdbcType=DECIMAL},
+             #{it.useRightAssetDep,jdbcType=DECIMAL},
+             #{it.othLossAsset,jdbcType=DECIMAL},
+             #{it.endBalCash,jdbcType=DECIMAL},
+             #{it.begBalCash,jdbcType=DECIMAL},
+             #{it.endBalCashEqu,jdbcType=DECIMAL},
+             #{it.begBalCashEqu,jdbcType=DECIMAL},
+             #{it.updateFlag,jdbcType=VARCHAR}
+            )
+        </foreach>
+        ON DUPLICATE KEY UPDATE
+        ann_date = VALUES(ann_date),
+        f_ann_date = VALUES(f_ann_date),
+        comp_type = VALUES(comp_type),
+        end_type = VALUES(end_type),
+        net_profit = VALUES(net_profit),
+        finan_exp = VALUES(finan_exp),
+        c_fr_sale_sg = VALUES(c_fr_sale_sg),
+        recp_tax_rends = VALUES(recp_tax_rends),
+        n_depos_incr_fi = VALUES(n_depos_incr_fi),
+        n_incr_loans_cb = VALUES(n_incr_loans_cb),
+        n_inc_borr_oth_fi = VALUES(n_inc_borr_oth_fi),
+        prem_fr_orig_contr = VALUES(prem_fr_orig_contr),
+        n_incr_insured_dep = VALUES(n_incr_insured_dep),
+        n_reinsur_prem = VALUES(n_reinsur_prem),
+        n_incr_disp_tfa = VALUES(n_incr_disp_tfa),
+        ifc_cash_incr = VALUES(ifc_cash_incr),
+        n_incr_disp_faas = VALUES(n_incr_disp_faas),
+        n_incr_loans_oth_bank = VALUES(n_incr_loans_oth_bank),
+        n_cap_incr_repur = VALUES(n_cap_incr_repur),
+        c_fr_oth_operate_a = VALUES(c_fr_oth_operate_a),
+        c_inf_fr_operate_a = VALUES(c_inf_fr_operate_a),
+        c_paid_goods_s = VALUES(c_paid_goods_s),
+        c_paid_to_for_empl = VALUES(c_paid_to_for_empl),
+        c_paid_for_taxes = VALUES(c_paid_for_taxes),
+        n_incr_clt_loan_adv = VALUES(n_incr_clt_loan_adv),
+        n_incr_dep_cbob = VALUES(n_incr_dep_cbob),
+        c_pay_claims_orig_inco = VALUES(c_pay_claims_orig_inco),
+        pay_handling_chrg = VALUES(pay_handling_chrg),
+        pay_comm_insur_plcy = VALUES(pay_comm_insur_plcy),
+        oth_cash_pay_oper_act = VALUES(oth_cash_pay_oper_act),
+        st_cash_out_act = VALUES(st_cash_out_act),
+        n_cashflow_act = VALUES(n_cashflow_act),
+        oth_recp_ral_inv_act = VALUES(oth_recp_ral_inv_act),
+        c_disp_withdrwl_invest = VALUES(c_disp_withdrwl_invest),
+        c_recp_return_invest = VALUES(c_recp_return_invest),
+        n_recp_disp_fiolta = VALUES(n_recp_disp_fiolta),
+        n_recp_disp_sobu = VALUES(n_recp_disp_sobu),
+        stot_inflows_inv_act = VALUES(stot_inflows_inv_act),
+        c_pay_acq_const_fiolta = VALUES(c_pay_acq_const_fiolta),
+        c_paid_invest = VALUES(c_paid_invest),
+        n_disp_subs_oth_biz = VALUES(n_disp_subs_oth_biz),
+        oth_pay_ral_inv_act = VALUES(oth_pay_ral_inv_act),
+        n_incr_pledge_loan = VALUES(n_incr_pledge_loan),
+        stot_out_inv_act = VALUES(stot_out_inv_act),
+        n_cashflow_inv_act = VALUES(n_cashflow_inv_act),
+        c_recp_borrow = VALUES(c_recp_borrow),
+        proc_issue_bonds = VALUES(proc_issue_bonds),
+        oth_cash_recp_ral_fnc_act = VALUES(oth_cash_recp_ral_fnc_act),
+        stot_cash_in_fnc_act = VALUES(stot_cash_in_fnc_act),
+        free_cashflow = VALUES(free_cashflow),
+        c_prepay_amt_borr = VALUES(c_prepay_amt_borr),
+        c_pay_dist_dpcp_int_exp = VALUES(c_pay_dist_dpcp_int_exp),
+        incl_dvd_profit_paid_sc_ms = VALUES(incl_dvd_profit_paid_sc_ms),
+        oth_cashpay_ral_fnc_act = VALUES(oth_cashpay_ral_fnc_act),
+        stot_cashout_fnc_act = VALUES(stot_cashout_fnc_act),
+        n_cash_flows_fnc_act = VALUES(n_cash_flows_fnc_act),
+        eff_fx_flu_cash = VALUES(eff_fx_flu_cash),
+        n_incr_cash_cash_equ = VALUES(n_incr_cash_cash_equ),
+        c_cash_equ_beg_period = VALUES(c_cash_equ_beg_period),
+        c_cash_equ_end_period = VALUES(c_cash_equ_end_period),
+        c_recp_cap_contrib = VALUES(c_recp_cap_contrib),
+        incl_cash_rec_saims = VALUES(incl_cash_rec_saims),
+        uncon_invest_loss = VALUES(uncon_invest_loss),
+        prov_depr_assets = VALUES(prov_depr_assets),
+        depr_fa_coga_dpba = VALUES(depr_fa_coga_dpba),
+        amort_intang_assets = VALUES(amort_intang_assets),
+        lt_amort_deferred_exp = VALUES(lt_amort_deferred_exp),
+        decr_deferred_exp = VALUES(decr_deferred_exp),
+        incr_acc_exp = VALUES(incr_acc_exp),
+        loss_disp_fiolta = VALUES(loss_disp_fiolta),
+        loss_scr_fa = VALUES(loss_scr_fa),
+        loss_fv_chg = VALUES(loss_fv_chg),
+        invest_loss = VALUES(invest_loss),
+        decr_def_inc_tax_assets = VALUES(decr_def_inc_tax_assets),
+        incr_def_inc_tax_liab = VALUES(incr_def_inc_tax_liab),
+        decr_inventories = VALUES(decr_inventories),
+        decr_oper_payable = VALUES(decr_oper_payable),
+        incr_oper_payable = VALUES(incr_oper_payable),
+        others = VALUES(others),
+        im_net_cashflow_oper_act = VALUES(im_net_cashflow_oper_act),
+        conv_debt_into_cap = VALUES(conv_debt_into_cap),
+        conv_copbonds_due_within_1y = VALUES(conv_copbonds_due_within_1y),
+        fa_fnc_leases = VALUES(fa_fnc_leases),
+        im_n_incr_cash_equ = VALUES(im_n_incr_cash_equ),
+        net_dism_capital_add = VALUES(net_dism_capital_add),
+        net_cash_rece_sec = VALUES(net_cash_rece_sec),
+        credit_impa_loss = VALUES(credit_impa_loss),
+        use_right_asset_dep = VALUES(use_right_asset_dep),
+        oth_loss_asset = VALUES(oth_loss_asset),
+        end_bal_cash = VALUES(end_bal_cash),
+        beg_bal_cash = VALUES(beg_bal_cash),
+        end_bal_cash_equ = VALUES(end_bal_cash_equ),
+        beg_bal_cash_equ = VALUES(beg_bal_cash_equ),
+        update_flag = VALUES(update_flag)
+    </insert>
+
+    <!-- 表内总条数，仅用于同步日志核对（单只股票一百多行，COUNT(*) 代价可忽略） -->
+    <select id="countAll" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_cashflow_statement_v2
+    </select>
+
+    <!--
+      按报告期末 end_date 筛区间，返回整行（列名保持数据库 snake_case，与 tushare 字段一致）。
+      当前端只要历史报表数据，SELECT * 不会多取无用的列；日期列由 Service 统一格式化为 yyyy-MM-dd，
+      id / created_at / updated_at 也在 Service 层剔除。
+      命中唯一索引 uk_ts_code_end_report 的最左前缀 ts_code，再按 end_date 范围扫描。
+    -->
+    <select id="selectRangeRows" resultType="java.util.LinkedHashMap">
+        SELECT *
+        FROM stock_cashflow_statement_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND end_date &gt;= #{startDate,jdbcType=DATE}
+          AND end_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY end_date ASC, report_type ASC
+    </select>
+
+</mapper>

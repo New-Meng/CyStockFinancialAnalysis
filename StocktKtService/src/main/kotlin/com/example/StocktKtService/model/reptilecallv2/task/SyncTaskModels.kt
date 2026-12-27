@@ -16,9 +16,15 @@ import io.swagger.v3.oas.annotations.media.Schema
  * 任务类型（数据域）。
  *
  * @property label 中文名，只用于展示
- * @property needsDateRange 是否接收 startDate / endDate：
- *   - 每日指标 / 关键指标按时间窗口展开明细，必须接收（不传默认 20150101~今天）；
- *   - 股票基础信息是一次全市场快照，历史股东户数 / 分红送股按股票逐只拉全历史，都不接收时间参数。
+ * @property needsDateRange 是否接收 startDate / endDate（默认 20150101~今天，晚于今天截断）：
+ *   - 每日指标 / 关键指标按时间窗口展开明细，必须接收；
+ *   - 利润表 / 资产负债表 / 现金流量表按股票逐只展开，但每只都带同一份时间窗口
+ *     （利润表窗口是报告期区间，资产负债表 / 现金流量表是公告日区间），成功收尾后水位记录窗口止日；
+ *   - 历史股东户数 / 分红送股是「可选时间窗口」：不传日期 = 按股票逐只拉全历史（全量，syncMode=FULL）；
+ *     传了 startDate/endDate = 按公告日（ann_date）逐日展开、每日拉全市场（区间更新，syncMode=RANGE），
+ *     两种模式成功后都把水位推进到 data_end_date（全量=创建当天，区间=窗口止日）；
+ *   - 股票基础信息 / 申万行业是一次全市场快照（1 条明细 ALL），不接收时间参数；
+ *     申万行业一条明细内部依次同步行业分类树与当前成分股。
  */
 @Schema(description = "全量同步任务类型")
 enum class SyncTaskType(val label: String, val needsDateRange: Boolean = false) {
@@ -32,11 +38,23 @@ enum class SyncTaskType(val label: String, val needsDateRange: Boolean = false) 
     @Schema(description = "关键指标（fina_indicator_vip，按报告期逐期拉全市场）")
     FINANCIAL_INDICATOR("关键指标", true),
 
-    @Schema(description = "历史股东户数（按股票逐只拉全历史）")
-    SHAREHOLDER_TOTAL("历史股东户数"),
+    @Schema(description = "历史股东户数（不传日期按股票逐只拉全历史；传 startDate/endDate 按公告日逐日展开增量）")
+    SHAREHOLDER_TOTAL("历史股东户数", true),
 
-    @Schema(description = "分红送股（按股票逐只拉全历史）")
-    SHARE_OUT_BONUS("分红送股");
+    @Schema(description = "分红送股（不传日期按股票逐只拉全历史；传 startDate/endDate 按公告日逐日展开增量，ann_date + imp_ann_date 双通道）")
+    SHARE_OUT_BONUS("分红送股", true),
+
+    @Schema(description = "利润表（income_vip，按股票逐只同步；窗口为报告期区间，默认 20150101~今天；合并报表 report_type=1 与单季合并 report_type=2 一起落库）")
+    INCOME_STATEMENT("利润表", true),
+
+    @Schema(description = "资产负债表（balancesheet_vip，按股票逐只同步；窗口为公告日区间，默认 20150101~今天；合并报表 report_type=1 与单季合并 report_type=2 一起落库）")
+    BALANCE_SHEET("资产负债表", true),
+
+    @Schema(description = "现金流量表（cashflow_vip，按股票逐只同步；窗口为公告日区间，默认 20150101~今天；合并报表 report_type=1 与单季合并 report_type=2 一起落库）")
+    CASHFLOW_STATEMENT("现金流量表", true),
+
+    @Schema(description = "申万行业（index_classify + index_member_all 固定 is_new=Y，一次全市场快照，1 条明细；分类表与成分表各自整表替换，不推进水位）")
+    INDUSTRY("申万行业");
 
     companion object {
         /** 入参解析：空 / 不认识的值一律 400，并把可选值列出来，避免调用方靠猜 */
@@ -95,13 +113,13 @@ data class SyncTaskSnapshot(
     @get:Schema(description = "任务名称", example = "每日指标全量初始化")
     val taskName: String,
 
-    @get:Schema(description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS")
+    @get:Schema(description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY")
     val taskType: String,
 
     @get:Schema(description = "任务类型中文名", example = "每日指标")
     val taskTypeLabel: String,
 
-    @get:Schema(description = "同步模式：FULL 全量（当前创建接口固定 FULL；INCREMENTAL / RANGE 为表字段预留值）")
+    @get:Schema(description = "同步模式：FULL 全量（不传日期/固定窗口类任务）/ RANGE 按公告日区间更新（仅 SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 传了 startDate/endDate 时）")
     val syncMode: String,
 
     @get:Schema(description = "任务状态：PENDING / RUNNING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED / CANCELED")
@@ -233,7 +251,7 @@ data class SyncCheckpointSnapshot(
     @get:Schema(description = "任务类型中文名", example = "每日指标")
     val taskTypeLabel: String,
 
-    @get:Schema(description = "该类型是否支持按水位增量更新（仅每日指标 / 关键指标为 true）", example = "true")
+    @get:Schema(description = "该类型是否支持按水位增量更新（除 STOCK_BASIC 外均为 true；股东户数/分红送股默认全量，传日期即按公告日区间增量）", example = "true")
     val supportsIncremental: Boolean,
 
     @get:Schema(description = "水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / SNAPSHOT 快照基准日；无记录为 null", example = "TRADE_DATE")

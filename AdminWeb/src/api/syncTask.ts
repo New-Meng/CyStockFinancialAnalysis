@@ -17,6 +17,10 @@ export type SyncTaskType =
   | 'FINANCIAL_INDICATOR'
   | 'SHAREHOLDER_TOTAL'
   | 'SHARE_OUT_BONUS'
+  | 'INCOME_STATEMENT'
+  | 'BALANCE_SHEET'
+  | 'CASHFLOW_STATEMENT'
+  | 'INDUSTRY'
 
 /** 同步任务快照（列表 / 状态接口统一出参） */
 export interface SyncTaskSnapshot {
@@ -86,9 +90,9 @@ export interface CreateSyncTaskParams {
   taskName: string
   /** 任务类型 */
   taskType: SyncTaskType | string
-  /** 数据窗口开始日期 YYYYMMDD；仅每日指标 / 关键指标支持，默认 20150101 */
+  /** 数据窗口开始日期 YYYYMMDD；除全市场快照类（STOCK_BASIC / INDUSTRY）外都支持，默认 20150101；股东户数/分红送股传了即按公告日区间更新（不传=按股票全量） */
   startDate?: string
-  /** 数据窗口结束日期 YYYYMMDD；仅每日指标 / 关键指标支持，默认今天（晚于今天按今天截断） */
+  /** 数据窗口结束日期 YYYYMMDD；同上，默认今天（晚于今天按今天截断） */
   endDate?: string
 }
 
@@ -114,9 +118,9 @@ export interface SyncCheckpointSnapshot {
   taskType: SyncTaskType | string
   /** 任务类型中文名 */
   taskTypeLabel: string
-  /** 该类型是否支持按水位增量更新（仅每日指标 / 关键指标为 true） */
+  /** 该类型是否支持按水位增量更新（除 STOCK_BASIC 外为 true；股东户数/分红送股默认全量，传日期即按公告日区间增量） */
   supportsIncremental: boolean
-  /** 水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / SNAPSHOT 快照基准日 */
+  /** 水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / ANN_DATE 公告日 / SNAPSHOT 快照基准日 */
   cursorName?: string | null
   /** 最近一次成功覆盖到的业务日期（yyyy-MM-dd）；无记录为 null */
   cursorDate?: string | null
@@ -202,4 +206,13 @@ export function fetchSyncTaskFailedDetails(
  */
 export function retrySyncTask(taskNo: string): Promise<SyncTaskSnapshot> {
   return httpPost<SyncTaskSnapshot>('/v2/reptile/sync-task/retry', { taskNo })
+}
+
+/**
+ * 删除同步任务：只删除任务记录与明细，已同步的业务数据与水位保留
+ * 执行中的任务会被后端拒绝（409），需先暂停或等待结束
+ * POST /api/v2/reptile/sync-task/delete
+ */
+export function deleteSyncTask(taskNo: string): Promise<SyncTaskSnapshot> {
+  return httpPost<SyncTaskSnapshot>('/v2/reptile/sync-task/delete', { taskNo })
 }

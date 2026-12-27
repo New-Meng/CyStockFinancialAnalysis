@@ -66,5 +66,28 @@ data class StockCodeNameEntity(
     var actName: String? = null,
 
     /** 实控人企业性质 */
-    var actEntType: String? = null
+    var actEntType: String? = null,
+
+    /**
+     * 以下 6 个申万行业字段不属于 stock_code_name_v2 表本身：
+     * 仅列表查询 selectPage 通过 LEFT JOIN stock_industry_member_v2 带出（当前最新归属），
+     * 其它查询（图表 / 按代码查单只）不查这几列，保持 null。
+     */
+    /** 申万一级行业指数代码（如 801010.SI） */
+    var swL1Code: String? = null,
+
+    /** 申万一级行业名称 */
+    var swL1Name: String? = null,
+
+    /** 申万二级行业指数代码（如 801016.SI） */
+    var swL2Code: String? = null,
+
+    /** 申万二级行业名称 */
+    var swL2Name: String? = null,
+
+    /** 申万三级行业指数代码（如 850111.SI） */
+    var swL3Code: String? = null,
+
+    /** 申万三级行业名称 */
+    var swL3Name: String? = null
 )

@@ -86,11 +86,18 @@ class StockChartService(
                 tradeDate = tradeDate.toString(),
                 close = e.closePrice,
                 turnoverRate = e.turnoverRate,
+                turnoverRateF = e.turnoverRateF,
                 volumeRatio = e.volumeRatio,
+                pe = e.pe,
                 peTtm = e.peTtm,
                 pb = e.pb,
+                ps = e.ps,
+                psTtm = e.psTtm,
                 dvRatio = e.dvRatio,
                 dvTtm = e.dvTtm,
+                totalShare = e.totalShare,
+                floatShare = e.floatShare,
+                freeShare = e.freeShare,
                 totalMv = e.totalMv,
                 circMv = e.circMv
             )

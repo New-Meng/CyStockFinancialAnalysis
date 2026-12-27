@@ -54,7 +54,104 @@ class StockQueryApiTest {
 
     @AfterEach
     fun deleteTestStocks() {
+        jdbcTemplate.update("DELETE FROM stock_industry_member_v2 WHERE ts_code LIKE 'IT9%'")
+        jdbcTemplate.update("DELETE FROM stock_industry_classify_v2 WHERE index_code LIKE 'IT8%'")
         jdbcTemplate.update("DELETE FROM stock_code_name_v2 WHERE ts_code LIKE 'IT9%'")
+    }
+
+    @Test
+    fun `按编制行业类型等级代码筛选股票`() {
+        // 测试用申万分类（index_code 用 IT8 前缀隔离；industry_code 反查用）
+        jdbcTemplate.update(
+            "INSERT INTO stock_industry_classify_v2 (index_code, industry_code, industry_name, level, parent_code, is_pub) VALUES " +
+                "('IT810001.SI', 'IT810001', '测试一级', 'L1', '0', 'Y'), " +
+                "('IT820001.SI', 'IT820001', '测试二级', 'L2', 'IT810001', 'Y'), " +
+                "('IT830001.SI', 'IT830001', '测试三级甲', 'L3', 'IT820001', 'Y'), " +
+                "('IT830002.SI', 'IT830002', '测试三级乙', 'L3', 'IT820001', 'Y')"
+        )
+        // 成分股：甲、乙在某三级行业；丁只有一级行业（二级/三级为空）；丙没有申万归属
+        jdbcTemplate.update(
+            "INSERT INTO stock_code_name_v2 (ts_code, symbol, name, area, industry, fullname, enname, cnspell, " +
+                "market, exchange, curr_type, list_status, list_date, is_hs, act_ent_type, created_at, updated_at) " +
+                "VALUES ('IT900004.SZ', 'IT900004', '测试股份丁', '测试省A', '测试行业乙', '测试股份有限公司丁', 'TEST-D', 'csgd', " +
+                "'创业板', 'SZSE', 'CNY', 'L', '20230101', 'N', '测试性质乙', '2026-12-04 10:00:00', '2026-12-04 10:00:00')"
+        )
+        jdbcTemplate.update(
+            "INSERT INTO stock_industry_member_v2 (ts_code, name, l1_code, l1_name, l2_code, l2_name, l3_code, l3_name, in_date, is_new) VALUES " +
+                "('IT900001.SH', '测试股份甲', 'IT810001.SI', '测试一级', 'IT820001.SI', '测试二级', 'IT830001.SI', '测试三级甲', '20200101', 'Y'), " +
+                "('IT900002.SZ', '测试股份乙', 'IT810001.SI', '测试一级', 'IT820001.SI', '测试二级', 'IT830002.SI', '测试三级乙', '20200101', 'Y'), " +
+                "('IT900004.SZ', '测试股份丁', 'IT810001.SI', '测试一级', NULL, NULL, NULL, NULL, '20200101', 'Y')"
+        )
+
+        // 只传编制行业类型 SW：筛出在申万体系下有归属的股票（丙无归属被排除）
+        val byType = query(name = "测试股份", industryType = "SW")["data"]
+        assertEquals(3, byType["total"].asInt())
+        assertEquals(
+            listOf("IT900001.SH", "IT900002.SZ", "IT900004.SZ"),
+            byType["items"].map { it["tsCode"].asText() }
+        )
+
+        // 列表每条带出申万当前一/二/三级行业（代码 + 名称）
+        val jia = byType["items"][0]
+        assertEquals("IT810001.SI", jia["swL1Code"].asText())
+        assertEquals("测试一级", jia["swL1Name"].asText())
+        assertEquals("IT820001.SI", jia["swL2Code"].asText())
+        assertEquals("测试二级", jia["swL2Name"].asText())
+        assertEquals("IT830001.SI", jia["swL3Code"].asText())
+        assertEquals("测试三级甲", jia["swL3Name"].asText())
+        // 只有一级归值的丁：二级 / 三级为 null 时不输出字段（JsonInclude.NON_NULL）
+        val ding = byType["items"][2]
+        assertEquals("IT810001.SI", ding["swL1Code"].asText())
+        assertEquals("测试一级", ding["swL1Name"].asText())
+        assertTrue(ding.get("swL2Code") == null)
+        assertTrue(ding.get("swL3Code") == null)
+        // 无申万归属的丙：6 个申万字段都不输出
+        val bing = query(name = "测试股份丙")["data"]["items"][0]
+        assertEquals("IT900003.SH", bing["tsCode"].asText())
+        assertTrue(bing.get("swL1Code") == null)
+
+        // 类型 + 等级 + 指数代码（申万 indexCode）：精确命中三级行业甲
+        val byL3 = query(industryType = "sw", industryLevel = "l3", industryCode = "it830001.si")["data"]
+        assertEquals(1, byL3["total"].asInt())
+        assertEquals("IT900001.SH", byL3["items"][0]["tsCode"].asText())
+
+        // 类型 + 等级 + 行业代码（industry_code，无 '.'）：服务端先反查成 index_code 再过滤
+        val byIndustryCode = query(industryType = "SW", industryLevel = "L3", industryCode = "IT830001")["data"]
+        assertEquals(1, byIndustryCode["total"].asInt())
+        assertEquals("IT900001.SH", byIndustryCode["items"][0]["tsCode"].asText())
+
+        // 只传类型 + 代码不传等级：三个级别任一命中即可
+        val noLevel = query(industryType = "SW", industryCode = "IT830002.SI")["data"]
+        assertEquals(1, noLevel["total"].asInt())
+        assertEquals("IT900002.SZ", noLevel["items"][0]["tsCode"].asText())
+
+        // 类型 + 等级（不传代码）：该等级有归属的股票（丁只有一级，查二级/三级时被排除）
+        val onlyL2 = query(name = "测试股份", industryType = "SW", industryLevel = "L2")["data"]
+        assertEquals(2, onlyL2["total"].asInt())
+        assertEquals(listOf("IT900001.SH", "IT900002.SZ"), onlyL2["items"].map { it["tsCode"].asText() })
+        val onlyL3 = query(name = "测试股份", industryType = "SW", industryLevel = "L3")["data"]
+        assertEquals(2, onlyL3["total"].asInt())
+        val onlyL1 = query(name = "测试股份", industryType = "SW", industryLevel = "L1")["data"]
+        assertEquals(3, onlyL1["total"].asInt())
+
+        // 类型 + 等级 + 代码与其他条件组合（名称 + 代码交集）
+        val combined = query(name = "乙", industryType = "SW", industryLevel = "L3", industryCode = "IT830002.SI")["data"]
+        assertEquals(1, combined["total"].asInt())
+        assertEquals("IT900002.SZ", combined["items"][0]["tsCode"].asText())
+
+        // 没传编制行业类型时，等级 / 代码一律忽略（即使传了非法等级也不校验、不过滤）
+        val ignored = query(name = "测试股份", industryLevel = "BAD", industryCode = "IT830001.SI")["data"]
+        assertEquals(4, ignored["total"].asInt())
+
+        // 传了类型但校验失败 → 400
+        assertEquals(400, query(industryType = "CSI")["code"].asInt())
+        assertEquals(400, query(industryType = "XX")["code"].asInt())
+        assertEquals(400, query(industryType = "SW", industryLevel = "L9")["code"].asInt())
+
+        // 查不到该行业代码下的股票 → 空分页
+        val none = query(industryType = "SW", industryLevel = "L3", industryCode = "IT899999.SI")["data"]
+        assertEquals(0, none["total"].asInt())
+        assertTrue(none["items"].isEmpty)
     }
 
     @Test
@@ -86,6 +183,8 @@ class StockQueryApiTest {
         assertEquals("20200101", first["listDate"].asText())
         assertEquals("N", first["isHs"].asText())
         assertEquals("测试性质甲", first["actEntType"].asText())
+        // 该股没有申万成分记录：申万字段不输出（LEFT JOIN 无命中为 NULL）
+        assertTrue(first.get("swL1Code") == null)
 
         // 分页：size=2 → 第 1 页 2 条，第 2 页 1 条，第 3 页空但 total 不变
         val page1 = query(name = "测试股份", page = 1, size = 2)["data"]
@@ -171,6 +270,9 @@ class StockQueryApiTest {
         area: String? = null,
         industry: String? = null,
         actEntType: String? = null,
+        industryType: String? = null,
+        industryLevel: String? = null,
+        industryCode: String? = null,
         page: Int? = null,
         size: Int? = null
     ): JsonNode {
@@ -180,6 +282,9 @@ class StockQueryApiTest {
         area?.let { req.param("area", it) }
         industry?.let { req.param("industry", it) }
         actEntType?.let { req.param("actEntType", it) }
+        industryType?.let { req.param("industryType", it) }
+        industryLevel?.let { req.param("industryLevel", it) }
+        industryCode?.let { req.param("industryCode", it) }
         page?.let { req.param("page", it.toString()) }
         size?.let { req.param("size", it.toString()) }
         return performJson(req)

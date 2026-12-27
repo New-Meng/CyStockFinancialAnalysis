@@ -39,6 +39,9 @@ interface SyncTaskDetailMapper {
         @Param("status") status: String
     ): Int
 
+    /** 删除某任务的全部明细（删除任务时在同一事务内调用） */
+    fun deleteByTaskId(@Param("taskId") taskId: Long): Int
+
     /**
      * 把停在 RUNNING 的明细重置回 PENDING。
      *

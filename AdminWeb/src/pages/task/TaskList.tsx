@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { App, Button, Card, Empty, Progress, Table, Tag, Tooltip, Typography, type TableProps } from 'antd'
+import { App, Button, Card, Empty, Popconfirm, Progress, Table, Tag, Tooltip, Typography, type TableProps } from 'antd'
 import { PlusOutlined } from '@ant-design/icons'
 import type { Dayjs } from 'dayjs'
 import SearchWidget, {
@@ -7,6 +7,7 @@ import SearchWidget, {
   type SearchValues,
 } from '../../components/search-widget'
 import {
+  deleteSyncTask,
   fetchSyncTaskList,
   pauseSyncTask,
   startSyncTask,
@@ -30,7 +31,7 @@ const PAGE_SIZE_OPTIONS = [10, 20, 50, 100]
 /** 终态任务不可再开始 / 暂停，操作列显示占位 */
 const TERMINAL_STATUSES: string[] = ['SUCCESS', 'PARTIAL_SUCCESS', 'FAILED', 'CANCELED']
 
-type TaskActionType = 'start' | 'pause'
+type TaskActionType = 'start' | 'pause' | 'delete'
 
 /** 搜索项配置：任务状态、任务类型、创建时间段 */
 const searchConfig: SearchFieldConfig[] = [
@@ -94,7 +95,7 @@ const baseColumns: NonNullable<TableProps<SyncTaskSnapshot>['columns']> = [
   {
     title: '任务类型',
     dataIndex: 'taskTypeLabel',
-    width: 88,
+    width: 106,
     render: (value: string, record) => {
       const meta = SYNC_TASK_TYPE_META[record.taskType as SyncTaskType]
       return <Tag color={meta?.color ?? 'purple'}>{value || meta?.label || record.taskType}</Tag>
@@ -254,7 +255,7 @@ export default function TaskList() {
     void loadTasks(lastValuesRef.current, 1, pageSize)
   }
 
-  // 开始 / 暂停任务：调用接口后提示并刷新当前页
+  // 开始 / 暂停 / 删除任务：调用接口后提示并刷新（删除当前页最后一条时回退到上一页）
   const runAction = useCallback(
     async (type: TaskActionType, task: SyncTaskSnapshot) => {
       setActionLoading({ id: task.id, type })
@@ -262,22 +263,27 @@ export default function TaskList() {
         if (type === 'start') {
           await startSyncTask(task.taskNo)
           message.success(`任务 ${task.taskNo} 已开始执行`)
-        } else {
+        } else if (type === 'pause') {
           const snapshot = await pauseSyncTask(task.taskNo)
           message.success(
             snapshot?.pausePending
               ? `任务 ${task.taskNo} 正在暂停，当前明细执行完成后停止`
               : `任务 ${task.taskNo} 已暂停`,
           )
+        } else {
+          await deleteSyncTask(task.taskNo)
+          message.success(`任务 ${task.taskNo} 已删除（已同步数据保留）`)
         }
-        await loadTasks(lastValuesRef.current, current, pageSize)
+        const nextPage =
+          type === 'delete' && tasks.length <= 1 && current > 1 ? current - 1 : current
+        await loadTasks(lastValuesRef.current, nextPage, pageSize)
       } catch (error) {
         message.error(error instanceof Error ? error.message : '任务操作失败')
       } finally {
         setActionLoading(null)
       }
     },
-    [message, loadTasks, current, pageSize],
+    [message, loadTasks, current, pageSize, tasks.length],
   )
 
   const columns = useMemo<NonNullable<TableProps<SyncTaskSnapshot>['columns']>>(
@@ -286,18 +292,16 @@ export default function TaskList() {
       {
         title: '操作',
         key: 'action',
-        width: 150,
+        width: 190,
         fixed: 'right',
         render: (_, record) => {
           const terminal = TERMINAL_STATUSES.includes(record.status)
           const hasFailed = (record.failedCount ?? 0) > 0
-          // 终态且没有失败明细时无任何操作
-          if (terminal && !hasFailed) {
-            return <span className="task-action-empty">-</span>
-          }
           const busy = actionLoading?.id === record.id
           const startEnabled = record.status === 'PENDING' || record.status === 'PAUSED'
           const pauseEnabled = record.status === 'RUNNING' && !record.pausePending
+          // 执行中的任务不可删除（后台仍在写明细），需先暂停或等待结束
+          const deleteDisabled = record.status === 'RUNNING'
           return (
             <div className="task-actions">
               {!terminal ? (
@@ -327,6 +331,25 @@ export default function TaskList() {
                   查看失败项
                 </Button>
               ) : null}
+              <Popconfirm
+                title="确认删除该任务？"
+                description="仅删除任务记录与明细，已同步的数据和同步水位都会保留。"
+                okText="删除"
+                cancelText="取消"
+                okButtonProps={{ danger: true }}
+                disabled={deleteDisabled || busy}
+                onConfirm={() => void runAction('delete', record)}
+              >
+                <Button
+                  type="link"
+                  size="small"
+                  danger
+                  disabled={deleteDisabled || busy}
+                  loading={busy && actionLoading?.type === 'delete'}
+                >
+                  删除
+                </Button>
+              </Popconfirm>
             </div>
           )
         },
@@ -369,7 +392,7 @@ export default function TaskList() {
             showTotal: (count) => `共 ${count} 条`,
             onChange: handlePageChange,
           }}
-          scroll={{ x: 1086 }}
+          scroll={{ x: 1144 }}
           locale={{
             emptyText: <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description="暂无任务" />,
           }}

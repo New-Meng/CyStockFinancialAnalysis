@@ -79,6 +79,12 @@
         WHERE task_no = #{taskNo,jdbcType=VARCHAR}
     </select>
 
+    <!-- 删除任务主行：只删 sync_task_v2，不动 sync_checkpoint_v2 / 业务数据表（明细由调用方同事务先删） -->
+    <delete id="deleteById">
+        DELETE FROM sync_task_v2
+        WHERE id = #{id,jdbcType=BIGINT}
+    </delete>
+
     <select id="selectByStatus" resultMap="SyncTaskResultMap">
         SELECT <include refid="Base_Column_List"/>
         FROM sync_task_v2

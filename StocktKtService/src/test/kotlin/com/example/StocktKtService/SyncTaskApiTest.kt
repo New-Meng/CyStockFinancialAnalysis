@@ -5,6 +5,9 @@ import com.example.StocktKtService.model.reptilecall.SyncResult
 import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskDetailStatus
 import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskSnapshot
 import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskStatus
+import com.example.StocktKtService.service.reptilecallv2.BalanceSheetSyncService
+import com.example.StocktKtService.service.reptilecallv2.CashflowStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.IncomeStatementSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
 import com.example.StocktKtService.service.reptilecallv2.StockCodeNameSyncService
@@ -37,9 +40,10 @@ import java.time.LocalDate
 import java.time.YearMonth
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * 全量同步任务 v2 的接口级验证（真实 MySQL + Mock 掉 5 个上游同步 service，不真打 tushare）。
+ * 全量同步任务 v2 的接口级验证（真实 MySQL + Mock 掉 8 个上游同步 service，不真打 tushare）。
  *
  * 覆盖：
  *  - 创建校验与明细展开（工作日 / 季度末 / 按股票）
@@ -89,6 +93,15 @@ class SyncTaskApiTest {
     @MockBean
     lateinit var shareOutBonusSyncService: ShareOutBonusSyncService
 
+    @MockBean
+    lateinit var incomeStatementSyncService: IncomeStatementSyncService
+
+    @MockBean
+    lateinit var balanceSheetSyncService: BalanceSheetSyncService
+
+    @MockBean
+    lateinit var cashflowStatementSyncService: CashflowStatementSyncService
+
     private var savedCheckpoints: List<Map<String, Any?>> = emptyList()
 
     @BeforeEach
@@ -130,10 +143,10 @@ class SyncTaskApiTest {
         assertEquals(400, unknown["code"].asInt())
         assertTrue(unknown["message"].asText().contains("SHAREHOLDER_TOTAL"))
 
-        // 股东户数不接受时间参数
-        val shareholderWithDate = create("IT-股东带日期", "SHAREHOLDER_TOTAL", "20250101", "20251231")
-        assertEquals(400, shareholderWithDate["code"].asInt())
-        assertTrue(shareholderWithDate["message"].asText().contains("不接受 startDate/endDate"))
+        // 仅纯快照类（股票基础信息）不接受时间参数；股东户数 / 分红送股传日期表示按公告日区间更新
+        val basicWithDate = create("IT-基础带日期", "STOCK_BASIC", "20250101", "20251231")
+        assertEquals(400, basicWithDate["code"].asInt())
+        assertTrue(basicWithDate["message"].asText().contains("不接受 startDate/endDate"))
 
         // 开始晚于结束
         val reversed = create("IT-倒挂", "PRICE_DAILY", "20250201", "20250101")
@@ -213,6 +226,107 @@ class SyncTaskApiTest {
                 "WHERE t.task_name = 'IT-股东户数-展开' ORDER BY d.id LIMIT 1", String::class.java
         )
         assertTrue(firstKey!!.startsWith("TS:"))
+    }
+
+    @Test
+    fun `股东户数与分红送股按公告日区间展开为逐日明细并推进水位`() {
+        // 清掉这两类现有水位，避免开发库更晚的水位（单调不回退）挡住本次推进断言；@AfterEach 会还原快照
+        jdbcTemplate.update(
+            "DELETE FROM sync_checkpoint_v2 WHERE data_type IN ('SHAREHOLDER_TOTAL', 'SHARE_OUT_BONUS')"
+        )
+
+        // ---- 股东户数：2025-01-01(周三) ~ 2025-01-03(周五) = 3 个自然日 → 3 条明细 ----
+        val holder = create("IT-股东公告区间", "SHAREHOLDER_TOTAL", "20250101", "20250103")
+        assertEquals(200, holder["code"].asInt())
+        val hd = holder["data"]
+        val holderNo = hd["taskNo"].asText()
+        val holderId = hd["id"].asLong()
+        assertEquals("RANGE", hd["syncMode"].asText())
+        assertEquals(3, hd["detailCount"].asInt())
+        assertEquals("2025-01-01", hd["dataStartDate"].asText())
+        assertEquals("2025-01-03", hd["dataEndDate"].asText())
+        val holderKeys = jdbcTemplate.queryForList(
+            "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY biz_date",
+            String::class.java, holderId
+        )
+        assertEquals(listOf("ANN:20250101", "ANN:20250102", "ANN:20250103"), holderKeys)
+        val holderParams = objectMapper.readTree(
+            jdbcTemplate.queryForObject(
+                "SELECT params_json FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id LIMIT 1",
+                String::class.java, holderId
+            )
+        )
+        assertEquals("20250101", holderParams["annDate"].asText())
+        // 区间明细没有 ts_code（按公告日拉全市场，不针对单只股票）
+        assertEquals(
+            0, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM sync_task_detail_v2 WHERE task_id = ? AND ts_code IS NOT NULL",
+                Int::class.java, holderId
+            )
+        )
+
+        // ---- 分红送股：同样逐日展开；传日期必须合法且开始不晚于结束 ----
+        val reversed = create("IT-公告区间倒序", "SHARE_OUT_BONUS", "20250103", "20250101")
+        assertEquals(400, reversed["code"].asInt())
+        assertTrue(reversed["message"].asText().contains("不能晚于"))
+        val badDate = create("IT-公告区间坏日期", "SHARE_OUT_BONUS", "2025-01-01", "20250103")
+        assertEquals(400, badDate["code"].asInt())
+        assertTrue(badDate["message"].asText().contains("YYYYMMDD"))
+
+        val bonus = create("IT-分红公告区间", "SHARE_OUT_BONUS", "20250101", "20250103")
+        assertEquals(200, bonus["code"].asInt())
+        assertEquals("RANGE", bonus["data"]["syncMode"].asText())
+        // 分红双通道：每天 ANN（annDate）+ IMP（impAnnDate）两条 → 3 天 6 条
+        assertEquals(6, bonus["data"]["detailCount"].asInt())
+        assertEquals("2025-01-03", bonus["data"]["dataEndDate"].asText())
+        val bonusId = bonus["data"]["id"].asLong()
+        val bonusKeys = jdbcTemplate.queryForList(
+            "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY biz_date, biz_key",
+            String::class.java, bonusId
+        )
+        assertEquals(
+            listOf(
+                "ANN:20250101", "IMP:20250101",
+                "ANN:20250102", "IMP:20250102",
+                "ANN:20250103", "IMP:20250103"
+            ),
+            bonusKeys
+        )
+        val impParams = objectMapper.readTree(
+            jdbcTemplate.queryForObject(
+                "SELECT params_json FROM sync_task_detail_v2 WHERE task_id = ? AND biz_key = 'IMP:20250102'",
+                String::class.java, bonusId
+            )
+        )
+        assertEquals("20250102", impParams["impAnnDate"].asText())
+
+        // ---- 执行股东户数区间任务：每条明细用 annDate 调上游，全部成功后水位推进到窗口止日 ----
+        Mockito.`when`(
+            shareholderTotalSyncService.syncShareholderTotal(
+                Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any()
+            )
+        ).thenReturn(SyncResult(total = 10, saved = 10, skipped = 0, batches = 1, costMs = 100))
+
+        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", holderNo))
+        val holderDone = awaitStatus(holderNo, SyncTaskStatus.SUCCESS)
+        assertEquals(3, holderDone.successCount)
+        assertEquals(0, holderDone.failedCount)
+        assertEquals(0, holderDone.emptyCount)
+
+        // 3 条明细分别以 annDate=20250101/02/03 调用上游（tsCode 为 null）
+        listOf("20250101", "20250102", "20250103").forEach { day ->
+            Mockito.verify(shareholderTotalSyncService).syncShareholderTotal(
+                Mockito.isNull(), Mockito.eq(day), Mockito.isNull(), Mockito.isNull(), Mockito.isNull()
+            )
+        }
+        // 水位：cursor_name=ANN_DATE，cursor_date=窗口止日，last_task_id=本任务
+        val cp = jdbcTemplate.queryForMap(
+            "SELECT cursor_name, cursor_date, last_task_id FROM sync_checkpoint_v2 " +
+                "WHERE data_type = 'SHAREHOLDER_TOTAL' AND scope_key = 'ALL'"
+        )
+        assertEquals("ANN_DATE", cp["cursor_name"])
+        assertEquals(java.sql.Date.valueOf("2025-01-03"), cp["cursor_date"])
+        assertEquals(holderId, (cp["last_task_id"] as Number).toLong())
     }
 
     // -------------------------------------------------------------------------
@@ -661,12 +775,277 @@ class SyncTaskApiTest {
         val firstBizKey = jdbcTemplate.queryForObject(
             "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id LIMIT 1", String::class.java, taskId
         )
-        assertEquals("DATE:" + cursor.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE), firstBizKey)
+        // 每日指标明细按工作日展开：若水位日恰逢周末（cursor = 今天-7 天随星期漂移），首条会顺延到下一个工作日
+        var firstWorkday = cursor
+        while (firstWorkday.dayOfWeek == DayOfWeek.SATURDAY || firstWorkday.dayOfWeek == DayOfWeek.SUNDAY) {
+            firstWorkday = firstWorkday.plusDays(1)
+        }
+        assertEquals("DATE:" + firstWorkday.format(java.time.format.DateTimeFormatter.BASIC_ISO_DATE), firstBizKey)
+    }
+
+    // -------------------------------------------------------------------------
+    // 三大报表：按股票展开 + 开始 / 失败重试 / 暂停续跑 / 水位
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `三大报表任务按股票展开并支持开始重试暂停与水位查询`() {
+        jdbcTemplate.update(
+            "INSERT INTO stock_code_name_v2 (ts_code, symbol, name) VALUES ('IT000001.SH', 'IT000001', 'IT测试股') " +
+                "ON DUPLICATE KEY UPDATE ts_code = ts_code"
+        )
+        val stockCount = jdbcTemplate.queryForObject("SELECT COUNT(*) FROM stock_code_name_v2", Long::class.java)!!
+        val today = LocalDate.now()
+        // 清掉三类报表的现有水位（@BeforeEach 已保存快照，@AfterEach 会还原），
+        // 让水位断言不受开发库已有更晚水位（单调不回退）的影响
+        jdbcTemplate.update(
+            "DELETE FROM sync_checkpoint_v2 WHERE data_type IN ('INCOME_STATEMENT', 'BALANCE_SHEET', 'CASHFLOW_STATEMENT')"
+        )
+
+        // 三种类型：创建展开（一只股票一条明细）、带时间窗口、taskNo 前缀、拒绝倒序窗口、水位查询
+        val specs = listOf(
+            Triple("INCOME_STATEMENT", "利润表", "INC"),
+            Triple("BALANCE_SHEET", "资产负债表", "BAL"),
+            Triple("CASHFLOW_STATEMENT", "现金流量表", "CSF")
+        )
+        val taskNos = mutableMapOf<String, String>()
+        val taskIds = mutableMapOf<String, Long>()
+        for ((type, label, prefix) in specs) {
+            val resp = create("IT-报表-$type", type, "20250101", "20251231")
+            assertEquals(200, resp["code"].asInt())
+            val data = resp["data"]
+            val taskNo = data["taskNo"].asText()
+            val taskId = data["id"].asLong()
+            taskNos[type] = taskNo
+            taskIds[type] = taskId
+            assertEquals(type, data["taskType"].asText())
+            assertEquals(label, data["taskTypeLabel"].asText())
+            assertEquals("PENDING", data["status"].asText())
+            assertEquals("FULL", data["syncMode"].asText())
+            assertEquals(stockCount.toInt(), data["detailCount"].asInt())
+            assertEquals(stockCount.toInt(), data["pendingCount"].asInt())
+            assertTrue(taskNo.startsWith(prefix), "taskNo 前缀应为 $prefix：$taskNo")
+            assertEquals("2025-01-01", data["dataStartDate"].asText())
+            assertEquals("2025-12-31", data["dataEndDate"].asText())
+
+            // 明细 = 一只股票一条：biz_key=TS:code，params_json 带 tsCode 与任务级时间窗口
+            val sample = jdbcTemplate.queryForMap(
+                "SELECT biz_key, ts_code, params_json FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id LIMIT 1", taskId
+            )
+            val bizKey = sample["biz_key"] as String
+            assertTrue(bizKey.startsWith("TS:"))
+            assertEquals(bizKey.removePrefix("TS:"), sample["ts_code"])
+            val sampleParams = objectMapper.readTree(sample["params_json"] as String)
+            assertEquals(sample["ts_code"], sampleParams["tsCode"].asText())
+            assertEquals("20250101", sampleParams["startDate"].asText())
+            assertEquals("20251231", sampleParams["endDate"].asText())
+
+            // 倒序时间窗口拒绝创建
+            val badWindow = create("IT-报表倒序日期-$type", type, "20251231", "20250101")
+            assertEquals(400, badWindow["code"].asInt())
+            assertTrue(badWindow["message"].asText().contains("不能晚于"))
+
+            // 水位查询：支持按水位增量（水位 = 上次任务窗口止日）
+            val cp = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", type))
+            assertEquals(200, cp["code"].asInt())
+            assertEquals(type, cp["data"]["taskType"].asText())
+            assertEquals(label, cp["data"]["taskTypeLabel"].asText())
+            assertEquals(true, cp["data"]["supportsIncremental"].asBoolean())
+
+            // 列表支持按新类型过滤
+            val list = performJson(get("/api/v2/reptile/sync-task/list").param("taskType", type).param("size", "100"))
+            assertEquals(200, list["code"].asInt())
+            assertTrue(list["data"]["items"].any { it["taskNo"].asText() == taskNo })
+        }
+
+        // ---- 利润表：失败 → 失败明细 → 原地 retry → 成功推进水位 ----
+        val incomeNo = taskNos.getValue("INCOME_STATEMENT")
+        val incomeId = taskIds.getValue("INCOME_STATEMENT")
+        keepDetails(incomeId, "TS:IT000001.SH")
+        Mockito.`when`(
+            incomeStatementSyncService.syncIncomeStatement(
+                Mockito.eq("IT000001.SH"),
+                Mockito.nullable(String::class.java),
+                Mockito.eq("20250101"),
+                Mockito.eq("20251231"),
+                Mockito.nullable(String::class.java)
+            )
+        ).thenThrow(BizException.upstreamError("模拟利润表上游失败"))
+
+        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", incomeNo))
+        val failed = awaitStatus(incomeNo, SyncTaskStatus.FAILED)
+        assertEquals(1, failed.detailCount)
+        assertEquals(0, failed.successCount)
+        assertEquals(1, failed.failedCount)
+        assertEquals(0, failed.pendingCount)
+        assertTrue(failed.taskNo.startsWith("INC"))
+        val failedData = performJson(get("/api/v2/reptile/sync-task/failed-details").param("taskNo", incomeNo))["data"]
+        assertEquals(1, failedData["total"].asInt())
+        assertEquals("TS:IT000001.SH", failedData["items"][0]["bizKey"].asText())
+        assertEquals("IT000001.SH", failedData["items"][0]["tsCode"].asText())
+        assertEquals("模拟利润表上游失败", failedData["items"][0]["errorMsg"].asText())
+        // 失败不推进水位
+        assertEquals(
+            0, jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM sync_checkpoint_v2 WHERE data_type = 'INCOME_STATEMENT' AND last_task_id = ?",
+                Int::class.java, incomeId
+            )
+        )
+
+        // 原地 retry：不新建任务，失败明细重置为 PENDING，任务回到 PENDING
+        val retried = performJson(post("/api/v2/reptile/sync-task/retry").param("taskNo", incomeNo))
+        assertEquals(200, retried["code"].asInt())
+        assertEquals(incomeNo, retried["data"]["taskNo"].asText())
+        assertEquals(incomeId, retried["data"]["id"].asLong())
+        assertEquals("PENDING", retried["data"]["status"].asText())
+        assertEquals(0, retried["data"]["failedCount"].asInt())
+        assertEquals(1, retried["data"]["pendingCount"].asInt())
+
+        Mockito.reset(incomeStatementSyncService)
+        Mockito.`when`(
+            incomeStatementSyncService.syncIncomeStatement(
+                Mockito.eq("IT000001.SH"),
+                Mockito.nullable(String::class.java),
+                Mockito.eq("20250101"),
+                Mockito.eq("20251231"),
+                Mockito.nullable(String::class.java)
+            )
+        ).thenReturn(SyncResult(total = 12, saved = 12, skipped = 0, batches = 1, costMs = 20))
+        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", incomeNo))
+        val incomeDone = awaitStatus(incomeNo, SyncTaskStatus.SUCCESS)
+        assertEquals("利润表", incomeDone.taskTypeLabel)
+        assertEquals(1, incomeDone.successCount)
+        assertEquals(0, incomeDone.failedCount)
+        assertEquals(0, incomeDone.pendingCount)
+        // 每条明细按 report_type=1 / 2 各调一次，统计合并
+        assertEquals(24L, incomeDone.savedRows)
+        assertEquals(2, incomeDone.attemptCount)
+        Mockito.verify(incomeStatementSyncService, Mockito.times(2)).syncIncomeStatement(
+            Mockito.eq("IT000001.SH"),
+            Mockito.nullable(String::class.java),
+            Mockito.eq("20250101"),
+            Mockito.eq("20251231"),
+            Mockito.nullable(String::class.java)
+        )
+        assertNull(incomeDone.errorMsg)
+        val cpRow = jdbcTemplate.queryForMap(
+            "SELECT cursor_name, DATE_FORMAT(cursor_date, '%Y-%m-%d') AS cursor_date, last_task_id " +
+                "FROM sync_checkpoint_v2 WHERE data_type = 'INCOME_STATEMENT' AND scope_key = 'ALL'"
+        )
+        // 水位 = 任务窗口止日（利润表 cursor 语义为报告期末）
+        assertEquals("END_DATE", cpRow["cursor_name"])
+        assertEquals("2025-12-31", cpRow["cursor_date"])
+        assertEquals(incomeId, (cpRow["last_task_id"] as Number).toLong())
+
+        // ---- 资产负债表：按明细 tsCode + 窗口分派调用 syncBalanceSheet 并成功 ----
+        val balanceNo = taskNos.getValue("BALANCE_SHEET")
+        val balanceId = taskIds.getValue("BALANCE_SHEET")
+        keepDetails(balanceId, "TS:IT000001.SH")
+        Mockito.`when`(
+            balanceSheetSyncService.syncBalanceSheet(
+                Mockito.eq("IT000001.SH"),
+                Mockito.nullable(String::class.java),
+                Mockito.eq("20250101"),
+                Mockito.eq("20251231"),
+                Mockito.nullable(String::class.java)
+            )
+        ).thenReturn(SyncResult(total = 20, saved = 20, skipped = 0, batches = 1, costMs = 30))
+        performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", balanceNo))
+        val balanceDone = awaitStatus(balanceNo, SyncTaskStatus.SUCCESS)
+        assertEquals("资产负债表", balanceDone.taskTypeLabel)
+        assertEquals(1, balanceDone.successCount)
+        assertEquals(0, balanceDone.failedCount)
+        assertEquals(20L, balanceDone.savedRows)
+        // 资产负债表是时点余额表，不分累计/单季：只调一次，且不传 reportType（上游默认合并报表）
+        Mockito.verify(balanceSheetSyncService, Mockito.times(1)).syncBalanceSheet(
+            Mockito.eq("IT000001.SH"),
+            Mockito.isNull(),
+            Mockito.eq("20250101"),
+            Mockito.eq("20251231"),
+            Mockito.isNull()
+        )
+        val balanceCp = jdbcTemplate.queryForMap(
+            "SELECT cursor_name, DATE_FORMAT(cursor_date, '%Y-%m-%d') AS cursor_date, last_task_id " +
+                "FROM sync_checkpoint_v2 WHERE data_type = 'BALANCE_SHEET' AND scope_key = 'ALL'"
+        )
+        assertEquals("ANN_DATE", balanceCp["cursor_name"])
+        assertEquals("2025-12-31", balanceCp["cursor_date"])
+        assertEquals(balanceId, (balanceCp["last_task_id"] as Number).toLong())
+
+        // ---- 现金流量表：暂停 / 续跑（两条明细，当前明细跑完即停） ----
+        val cashNo = taskNos.getValue("CASHFLOW_STATEMENT")
+        val cashId = taskIds.getValue("CASHFLOW_STATEMENT")
+        val secondKey = jdbcTemplate.queryForObject(
+            "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? AND biz_key <> 'TS:IT000001.SH' ORDER BY id LIMIT 1",
+            String::class.java, cashId
+        )!!
+        keepDetails(cashId, "TS:IT000001.SH", secondKey)
+
+        val firstStarted = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val calls = AtomicInteger(0)
+        Mockito.doAnswer { invocation ->
+            if (calls.getAndIncrement() == 0) {
+                firstStarted.countDown()
+                releaseFirst.await(5, TimeUnit.SECONDS)
+            }
+            SyncResult(total = 8, saved = 8, skipped = 0, batches = 1, costMs = 5)
+        }.`when`(cashflowStatementSyncService).syncCashflowStatement(
+            Mockito.anyString(),
+            Mockito.nullable(String::class.java),
+            Mockito.eq("20250101"),
+            Mockito.eq("20251231"),
+            Mockito.nullable(String::class.java)
+        )
+        try {
+            performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", cashNo))
+            assertTrue(firstStarted.await(5, TimeUnit.SECONDS), "现金流量表第一条明细应已开始执行")
+
+            // 执行中暂停：立即返回 pausePending=true，当前明细跑完才停
+            val pauseBody = performJson(post("/api/v2/reptile/sync-task/pause").param("taskNo", cashNo))
+            assertEquals(200, pauseBody["code"].asInt())
+            assertEquals("RUNNING", pauseBody["data"]["status"].asText())
+            assertEquals(true, pauseBody["data"]["pausePending"].asBoolean())
+
+            releaseFirst.countDown()
+            val paused = awaitStatus(cashNo, SyncTaskStatus.PAUSED)
+            assertEquals("现金流量表", paused.taskTypeLabel)
+            assertEquals(1, paused.successCount)
+            assertEquals(0, paused.failedCount)
+            assertEquals(1, paused.pendingCount)
+            assertEquals(1, paused.attemptCount)
+            assertNull(paused.finishedAt)
+
+            // 续跑：只跑剩下的一条，任务号不变
+            performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", cashNo))
+            val resumed = awaitStatus(cashNo, SyncTaskStatus.SUCCESS)
+            assertEquals(cashNo, resumed.taskNo)
+            assertEquals(2, resumed.successCount)
+            assertEquals(0, resumed.pendingCount)
+            assertEquals(2, resumed.attemptCount)
+            // 两条明细 × 两种报表口径 × 每次 8 行
+            assertEquals(32L, resumed.savedRows)
+        } finally {
+            releaseFirst.countDown()
+        }
     }
 
     // -------------------------------------------------------------------------
     // helpers
     // -------------------------------------------------------------------------
+
+    /** 把任务明细裁剪成只剩指定 biz_key（测试用：避免对库里的 5000+ 只股票逐只 mock 跑完整任务） */
+    private fun keepDetails(taskId: Long, vararg bizKeys: String) {
+        val placeholders = bizKeys.joinToString(",") { "?" }
+        jdbcTemplate.update(
+            "DELETE FROM sync_task_detail_v2 WHERE task_id = ? AND biz_key NOT IN ($placeholders)",
+            taskId, *bizKeys
+        )
+        jdbcTemplate.update(
+            "UPDATE sync_task_v2 SET detail_count = " +
+                "(SELECT COUNT(*) FROM sync_task_detail_v2 WHERE task_id = ?) WHERE id = ?",
+            taskId, taskId
+        )
+    }
 
     /** [start, end] 内周一至周五的天数（与每日指标明细展开口径一致） */
     private fun workdaysBetween(start: LocalDate, end: LocalDate): Int {

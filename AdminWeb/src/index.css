@@ -98,7 +98,8 @@ body {
 
 /* ===== 页面卡片 ===== */
 .task-list-page,
-.stock-list-page {
+.stock-list-page,
+.industry-list-page {
   display: flex;
   flex-direction: column;
   gap: 16px;
@@ -107,7 +108,8 @@ body {
 }
 
 .task-list-page .page-card,
-.stock-list-page .page-card {
+.stock-list-page .page-card,
+.industry-list-page .page-card {
   flex: 1;
   min-height: 0;
 }
@@ -181,7 +183,8 @@ body {
 }
 
 .task-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th,
-.stock-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th {
+.stock-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th,
+.industry-list-page .page-card .ant-table-wrapper .ant-table-thead > tr > th {
   background: #faf7ff;
   color: #4c1d95;
   font-weight: 600;
@@ -273,6 +276,22 @@ body {
   font-size: 12px;
   color: #8c869c;
   letter-spacing: 0.3px;
+}
+
+/* 申万行业列：一/二/三级名称用「 / 」拼接，每段可点击跳到行业分类页 */
+.stock-sw-industry {
+  font-size: 13px;
+  line-height: 1.4;
+}
+
+.stock-sw-industry .stock-sw-link {
+  font-size: 13px;
+  padding: 0;
+}
+
+.stock-sw-sep {
+  color: #b8b2c7;
+  margin: 0 1px;
 }
 
 .stock-date {
@@ -453,14 +472,78 @@ body {
   color: #a29bb5;
 }
 
+.stock-metrics__groups {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stock-metrics__group {
+  padding: 8px 10px 10px;
+  border-radius: 10px;
+  background: #fbf9ff;
+}
+
+.stock-metrics__group-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 8px;
+  margin-bottom: 8px;
+}
+
+.stock-metrics__group-tag {
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  white-space: nowrap;
+}
+
+.stock-metrics__group-tag--daily {
+  color: #6d28d9;
+  background: rgba(124, 58, 237, 0.12);
+}
+
+.stock-metrics__group-tag--quarterly {
+  color: #be185d;
+  background: rgba(236, 72, 153, 0.12);
+}
+
+.stock-metrics__group-tag--dividend {
+  color: #b45309;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.stock-metrics__group-desc {
+  font-size: 12px;
+  color: #a29bb5;
+}
+
+.stock-metrics__report-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 12px;
+  color: #7b7490;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.stock-metrics__report-switch-label {
+  color: #a29bb5;
+}
+
 .stock-metrics__list {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .stock-metrics__tip {
-  margin-top: 12px;
+  margin-top: 10px;
   font-size: 12px;
   color: #b3adc2;
 }
@@ -468,18 +551,35 @@ body {
 .stock-metric-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 30px;
-  padding: 0 12px;
+  gap: 5px;
+  height: 26px;
+  padding: 0 10px;
   border: 1px solid #ece5f8;
   border-radius: 999px;
   background: #fff;
   color: #7b7490;
-  font-size: 13px;
+  font-size: 12px;
   line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
   user-select: none;
   transition: all 0.18s ease;
+}
+
+/* tag 前缀：标明指标来自哪张表（每日指标 / 利润表 / 资产负债表 / 现金流量表 等） */
+.stock-metric-chip__table {
+  flex: none;
+  padding-right: 5px;
+  border-right: 1px solid #ece5f8;
+  font-size: 11px;
+  font-weight: 400;
+  line-height: 12px;
+  color: #a29bb5;
+}
+
+.stock-metric-chip--active .stock-metric-chip__table {
+  color: #8c869c;
+  border-right-color: color-mix(in srgb, var(--metric-color) 28%, #ece5f8);
 }
 
 .stock-metric-chip:hover {
@@ -563,8 +663,48 @@ body {
 
 .stock-chart__body {
   position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
   flex: 1;
-  min-height: 280px;
+  min-height: 620px;
+}
+
+/* 拆分为三张独立图表：日线在上、季度指标居中、分红送股在下，各自撑满分配的纵向空间 */
+.stock-chart__pane {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.stock-chart__pane-title {
+  flex: none;
+  padding: 2px 4px 0;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 18px;
+  color: #8c869c;
+  letter-spacing: 0.2px;
+}
+
+.stock-chart__pane-chart {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.stock-chart__pane--daily {
+  flex-grow: 1.05;
+}
+
+.stock-chart__pane--quarterly {
+  flex-grow: 1;
+}
+
+.stock-chart__pane--dividend {
+  flex-grow: 0.9;
 }
 
 .stock-chart__body .echart {
@@ -615,4 +755,60 @@ body {
   .stock-blank {
     min-height: 120px;
   }
+}
+
+/* ===== 申万行业分类 ===== */
+.industry-index-code {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 12px;
+  color: #4c1d95;
+  white-space: nowrap;
+}
+
+.industry-name {
+  color: #2f2a3d;
+}
+
+/* 下钻路径条：面包屑回退 + 返回上一级按钮 */
+.industry-crumb-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: #faf7ff;
+  border: 1px solid #f1eafb;
+}
+
+.industry-crumb {
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+.industry-crumb .ant-breadcrumb-link {
+  color: #6b6480;
+}
+
+.industry-crumb__link {
+  color: #7c3aed;
+  text-decoration: none;
+}
+
+.industry-crumb__link:hover {
+  color: #6d28d9;
+  text-decoration: underline;
+}
+
+.industry-crumb__current {
+  color: #2f2a3d;
+  font-weight: 600;
+}
+
+.industry-crumb__back {
+  flex: none;
+  height: auto;
+  padding: 0 4px;
 }

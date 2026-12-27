@@ -57,13 +57,14 @@ class StockChartApiTest {
 
         // 每日指标（基准序列）：第二日带 pe_ttm / 其它指标，并留一条区间外数据验证过滤
         jdbcTemplate.update(
-            "INSERT INTO stock_price_daily_v2 (ts_code, trade_date, `close`, turnover_rate, volume_ratio, pe_ttm, pb, dv_ratio, dv_ttm, total_mv, circ_mv) VALUES " +
-                "('IT900C.SH', '2024-12-30', 100.1000, 0.5000, 1.0000, 10.0000, 1.0000, 2.0000, 2.1000, 100000.0000, 90000.0000), " +
-                "('IT900C.SH', '2024-12-31', 101.2000, 0.6000, 1.1000, 12.3400, 1.2000, 2.2000, 2.3000, 101000.0000, 91000.0000), " +
-                "('IT900C.SH', '2025-01-02', 102.3000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
-                "('IT900C.SH', '2025-01-03', 103.4000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
-                "('IT900C.SH', '2025-01-06', 104.5000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
-                "('IT900C.SH', '2025-02-10', 999.0000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
+            "INSERT INTO stock_price_daily_v2 (ts_code, trade_date, `close`, turnover_rate, turnover_rate_f, volume_ratio, " +
+                "pe, pe_ttm, pb, ps, ps_ttm, dv_ratio, dv_ttm, total_share, float_share, free_share, total_mv, circ_mv) VALUES " +
+                "('IT900C.SH', '2024-12-30', 100.1000, 0.5000, 0.7000, 1.0000, 9.0000, 10.0000, 1.0000, 4.0000, 3.9000, 2.0000, 2.1000, 1000.0000, 900.0000, 600.0000, 100000.0000, 90000.0000), " +
+                "('IT900C.SH', '2024-12-31', 101.2000, 0.6000, 0.8000, 1.1000, 11.0000, 12.3400, 1.2000, 5.2000, 5.0000, 2.2000, 2.3000, 1100.0000, 950.0000, 650.0000, 101000.0000, 91000.0000), " +
+                "('IT900C.SH', '2025-01-02', 102.3000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
+                "('IT900C.SH', '2025-01-03', 103.4000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
+                "('IT900C.SH', '2025-01-06', 104.5000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL), " +
+                "('IT900C.SH', '2025-02-10', 999.0000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)"
         )
 
         // 分红送股：两条区间内「实施」+ 一条区间外实施 + 一条预案
@@ -134,6 +135,14 @@ class StockChartApiTest {
         assertEquals(1.2, prices[1]["pb"].asDouble(), 0.0001)
         assertEquals(2.3, prices[1]["dvTtm"].asDouble(), 0.0001)
         assertEquals(0.6, prices[1]["turnoverRate"].asDouble(), 0.0001)
+        assertEquals(0.8, prices[1]["turnoverRateF"].asDouble(), 0.0001)
+        assertEquals(1.1, prices[1]["volumeRatio"].asDouble(), 0.0001)
+        assertEquals(11.0, prices[1]["pe"].asDouble(), 0.0001)
+        assertEquals(5.2, prices[1]["ps"].asDouble(), 0.0001)
+        assertEquals(5.0, prices[1]["psTtm"].asDouble(), 0.0001)
+        assertEquals(1100.0, prices[1]["totalShare"].asDouble(), 0.0001)
+        assertEquals(950.0, prices[1]["floatShare"].asDouble(), 0.0001)
+        assertEquals(650.0, prices[1]["freeShare"].asDouble(), 0.0001)
         assertEquals(101000.0, prices[1]["totalMv"].asDouble(), 0.0001)
         assertEquals(91000.0, prices[1]["circMv"].asDouble(), 0.0001)
 

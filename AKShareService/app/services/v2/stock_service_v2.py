@@ -3,18 +3,36 @@
 from __future__ import annotations
 
 from app.providers.tushare.client import (
+    BALANCE_SHEET_ROW_LIMIT,
+    CASHFLOW_ROW_LIMIT,
     DAILY_BASIC_ROW_LIMIT,
+    DAILY_ROW_LIMIT,
     DIVIDEND_ROW_LIMIT,
     FINA_INDICATOR_ROW_LIMIT,
+    INCOME_ROW_LIMIT,
+    INDUSTRY_CLASSIFY_ROW_LIMIT,
+    INDUSTRY_MEMBER_ROW_LIMIT,
     STOCK_HOLDER_NUMBER_ROW_LIMIT,
+    BalanceSheetParams,
+    CashflowParams,
     DailyBasicParams,
+    DailyParams,
     DividendParams,
     FinaIndicatorParams,
     HolderNumberParams,
+    IncomeParams,
+    IndustryClassifyParams,
+    IndustryMemberParams,
     TuShareClient,
     TuShareClientError,
 )
 from app.schemas.v2.stock import (
+    BalanceSheetData,
+    CashflowData,
+    DailyPriceData,
+    IncomeStatementData,
+    IndustryClassifyData,
+    IndustryMemberData,
     ShareOutBonusData,
     ShareholderTotalData,
     StockIndicatorData,
@@ -226,6 +244,43 @@ class StockServiceV2:
             truncated=total >= DAILY_BASIC_ROW_LIMIT,
         )
 
+    # 获取历史日线（tushare daily）
+    def get_stock_daily(
+        self,
+        ts_code: str | None = None,
+        trade_date: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> DailyPriceData:
+        """获取历史日线（一行 = 一只股票的一个交易日）。
+
+        返回开高低收/涨跌额/涨跌幅/成交量额 + 盘后成交量额（ah_vol / ah_amount）。
+        参数组合由调用方决定：trade_date 单日全市场、ts_code + 日期区间查单股历史、
+        或只传 ts_code。这里只拦「开始日期晚于结束日期」这种明显写错的参数。
+        """
+        # YYYYMMDD 定长纯数字，字典序即时间序，直接比字符串即可
+        if start_date and end_date and start_date > end_date:
+            raise InvalidQueryError("start_date 不能晚于 end_date")
+
+        params = DailyParams(
+            ts_code=(ts_code or "").strip() or None,
+            trade_date=(trade_date or "").strip() or None,
+            start_date=(start_date or "").strip() or None,
+            end_date=(end_date or "").strip() or None,
+        )
+        try:
+            df = self._client.fetch_daily(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        # 触及单次上限说明很可能被截断，显式标注出来，避免调用方把不完整数据当成全量
+        return DailyPriceData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= DAILY_ROW_LIMIT,
+        )
+
     # 获取历史股东人数（tushare stk_holdernumber）
     def get_shareholder_total(
         self,
@@ -267,4 +322,227 @@ class StockServiceV2:
             items=dataframe_to_records(df),
             total=total,
             truncated=total >= STOCK_HOLDER_NUMBER_ROW_LIMIT,
+        )
+
+    # 获取利润表（tushare income_vip）：单只股票，可按报告期 / 报告期区间与报表类型过滤
+    def get_income_statement(
+        self,
+        ts_code: str | None = None,
+        period: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+        report_type: str | None = None,
+    ) -> IncomeStatementData:
+        """获取利润表（一行 = 一只股票一个报告期的一种报表类型）。
+
+        只开放「按单只股票查」：ts_code 必填，空值直接拦成 400，不去打上游。
+        入参 period 指定单个报告期（如 20250930），start_date / end_date 是
+        **报告期**区间（不是公告日）。
+        report_type 只放行 1（合并报表，累计口径）和 2（单季合并，单季口径），
+        不传时交给 tushare 默认（1）。
+        """
+        normalized_code = (ts_code or "").strip()
+        if not normalized_code:
+            raise InvalidQueryError(
+                "ts_code 不能为空：利润表接口只支持按单只股票查询，如 600519.SH"
+            )
+        # YYYYMMDD 定长纯数字，字典序即时间序，直接比字符串即可
+        if start_date and end_date and start_date > end_date:
+            raise InvalidQueryError("start_date 不能晚于 end_date")
+
+        normalized_report_type = (report_type or "").strip() or None
+        if normalized_report_type is not None and normalized_report_type not in {"1", "2"}:
+            raise InvalidQueryError(
+                "report_type 只支持 1（合并报表，累计口径）或 2（单季合并，单季口径）"
+            )
+
+        params = IncomeParams(
+            ts_code=normalized_code,
+            start_date=start_date,
+            end_date=end_date,
+            period=(period or "").strip() or None,
+            report_type=normalized_report_type,
+        )
+        try:
+            df = self._client.fetch_income(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        # 触及单次上限说明很可能被截断，显式标注出来，避免调用方把不完整数据当成全量
+        return IncomeStatementData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= INCOME_ROW_LIMIT,
+        )
+
+    # 获取资产负债表（tushare balancesheet_vip）：单只股票，可按报告期 / 公告日区间与报表类型过滤
+    def get_balance_sheet(
+        self,
+        ts_code: str | None = None,
+        period: str | None = None,
+        report_type: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> BalanceSheetData:
+        """获取资产负债表（一行 = 一只股票一个报告期的一种报表类型）。
+
+        只开放「按单只股票查」：ts_code 必填，空值直接拦成 400，不去打上游。
+        period 指定单个报告期（如 20171231 年报 / 20170630 半年报）；
+        start_date / end_date 是**公告日**区间。
+        report_type 只放行 1（合并报表）和 2（单季合并），不传时交给 tushare 默认（1）。
+        """
+        normalized_code = (ts_code or "").strip()
+        if not normalized_code:
+            raise InvalidQueryError(
+                "ts_code 不能为空：资产负债表接口只支持按单只股票查询，如 600519.SH"
+            )
+        # YYYYMMDD 定长纯数字，字典序即时间序，直接比字符串即可
+        if start_date and end_date and start_date > end_date:
+            raise InvalidQueryError("start_date 不能晚于 end_date")
+
+        normalized_report_type = (report_type or "").strip() or None
+        if normalized_report_type is not None and normalized_report_type not in {"1", "2"}:
+            raise InvalidQueryError(
+                "report_type 只支持 1（合并报表）或 2（单季合并）"
+            )
+
+        params = BalanceSheetParams(
+            ts_code=normalized_code,
+            period=(period or "").strip() or None,
+            report_type=normalized_report_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        try:
+            df = self._client.fetch_balance_sheet(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        # 触及单次上限说明很可能被截断，显式标注出来，避免调用方把不完整数据当成全量
+        return BalanceSheetData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= BALANCE_SHEET_ROW_LIMIT,
+        )
+
+    # 获取现金流量表（tushare cashflow_vip）：单只股票，可按报告期 / 公告日区间与报表类型过滤
+    def get_cashflow_statement(
+        self,
+        ts_code: str | None = None,
+        period: str | None = None,
+        report_type: str | None = None,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> CashflowData:
+        """获取现金流量表（一行 = 一只股票一个报告期的一种报表类型）。
+
+        只开放「按单只股票查」：ts_code 必填，空值直接拦成 400，不去打上游。
+        period 指定单个报告期（如 20171231 年报 / 20170630 半年报）；
+        start_date / end_date 是**公告日**区间。
+        report_type 只放行 1（合并报表）和 2（单季合并），不传时交给 tushare 默认（1）。
+        """
+        normalized_code = (ts_code or "").strip()
+        if not normalized_code:
+            raise InvalidQueryError(
+                "ts_code 不能为空：现金流量表接口只支持按单只股票查询，如 600519.SH"
+            )
+        # YYYYMMDD 定长纯数字，字典序即时间序，直接比字符串即可
+        if start_date and end_date and start_date > end_date:
+            raise InvalidQueryError("start_date 不能晚于 end_date")
+
+        normalized_report_type = (report_type or "").strip() or None
+        if normalized_report_type is not None and normalized_report_type not in {"1", "2"}:
+            raise InvalidQueryError(
+                "report_type 只支持 1（合并报表）或 2（单季合并）"
+            )
+
+        params = CashflowParams(
+            ts_code=normalized_code,
+            period=(period or "").strip() or None,
+            report_type=normalized_report_type,
+            start_date=start_date,
+            end_date=end_date,
+        )
+        try:
+            df = self._client.fetch_cashflow(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        # 触及单次上限说明很可能被截断，显式标注出来，避免调用方把不完整数据当成全量
+        return CashflowData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= CASHFLOW_ROW_LIMIT,
+        )
+
+    # 获取申万行业分类（tushare index_classify）
+    def get_industry_classify(
+        self,
+        index_code: str | None = None,
+        level: str | None = None,
+        parent_code: str | None = None,
+    ) -> IndustryClassifyData:
+        """获取申万行业分类树（一行 = 一个行业节点 L1/L2/L3）。
+
+        所有参数均可选；level 只允许 L1 / L2 / L3，不传则返回全部分级。
+        分类版本由调用层固定为 SW2021（申万2021版），不接受调用方指定 src。
+        """
+        normalized_level = (level or "").strip().upper() or None
+        if normalized_level is not None and normalized_level not in {"L1", "L2", "L3"}:
+            raise InvalidQueryError("level 只支持 L1 / L2 / L3")
+
+        params = IndustryClassifyParams(
+            index_code=(index_code or "").strip() or None,
+            level=normalized_level,
+            parent_code=(parent_code or "").strip() or None,
+        )
+        try:
+            df = self._client.fetch_industry_classify(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        return IndustryClassifyData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= INDUSTRY_CLASSIFY_ROW_LIMIT,
+        )
+
+    # 获取申万行业成分（tushare index_member_all）
+    def get_industry_member(
+        self,
+        l1_code: str | None = None,
+        l2_code: str | None = None,
+        l3_code: str | None = None,
+        ts_code: str | None = None,
+        is_new: str | None = None,
+    ) -> IndustryMemberData:
+        """获取申万行业成分股（一行 = 一只股票在一个申万行业中的归属记录）。
+
+        所有参数均可选；is_new 只允许 Y / N（Y = 只取当前最新成分）。
+        """
+        normalized_is_new = (is_new or "").strip().upper() or None
+        if normalized_is_new is not None and normalized_is_new not in {"Y", "N"}:
+            raise InvalidQueryError("is_new 只支持 Y 或 N")
+
+        params = IndustryMemberParams(
+            l1_code=(l1_code or "").strip() or None,
+            l2_code=(l2_code or "").strip() or None,
+            l3_code=(l3_code or "").strip() or None,
+            ts_code=(ts_code or "").strip() or None,
+            is_new=normalized_is_new,
+        )
+        try:
+            df = self._client.fetch_industry_member(params)
+        except TuShareClientError as exc:
+            raise StockDataUnavailableError(str(exc)) from exc
+
+        total = len(df)
+        return IndustryMemberData(
+            items=dataframe_to_records(df),
+            total=total,
+            truncated=total >= INDUSTRY_MEMBER_ROW_LIMIT,
         )

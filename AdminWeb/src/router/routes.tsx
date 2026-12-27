@@ -1,11 +1,13 @@
 import type { ReactNode } from 'react'
 import { matchPath } from 'react-router-dom'
 import {
+  ApartmentOutlined,
   FundOutlined,
   ScheduleOutlined,
   StockOutlined,
   UnorderedListOutlined,
 } from '@ant-design/icons'
+import IndustryClassifyList from '../pages/industry/IndustryClassifyList'
 import StockDetail from '../pages/stock/StockDetail'
 import StockList from '../pages/stock/StockList'
 import TaskList from '../pages/task/TaskList'
@@ -51,6 +53,18 @@ export const appRoutes: AppRouteConfig[] = [
           hideInMenu: true,
           activeMenu: '/stock/list',
         },
+      },
+    ],
+  },
+
+  {
+    path: '/industry',
+    meta: { title: '行业分类', icon: <ApartmentOutlined /> },
+    children: [
+      {
+        path: '/industry/classify',
+        element: <IndustryClassifyList />,
+        meta: { title: '申万行业分类', icon: <UnorderedListOutlined /> },
       },
     ],
   },
