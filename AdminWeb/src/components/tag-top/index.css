@@ -1,11 +1,39 @@
-/* 标签页导航条：白色圆角卡片，位于搜索/内容区域上方 */
+/* 标签页导航条：白色圆角卡片，固定在页面顶部，位于顶部横条（56px）下方 */
 .tag-top {
+  position: sticky;
+  top: 56px;
+  z-index: 90;
   flex: none;
   margin-bottom: 12px;
   padding: 6px 10px 0;
   background: #fff;
   border-radius: 12px;
   box-shadow: 0 2px 10px rgba(124, 58, 237, 0.05);
+}
+
+/* 吸顶时遮住内容区 20px 的顶部留白，避免滚动内容从缝隙透出 */
+.tag-top::before {
+  content: '';
+  position: absolute;
+  top: -20px;
+  left: -24px;
+  right: -24px;
+  height: 20px;
+  background: #f6f4fb;
+  pointer-events: none;
+}
+
+.tag-top__refresh {
+  color: #7c3aed !important;
+  margin-left: 4px;
+}
+
+.tag-top__refresh:hover {
+  background: rgba(124, 58, 237, 0.08) !important;
+}
+
+.tag-top__refresh:disabled {
+  color: rgba(124, 58, 237, 0.45) !important;
 }
 
 /* 只保留标签栏，页面内容由路由缓存区域渲染 */

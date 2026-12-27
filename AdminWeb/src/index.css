@@ -93,7 +93,9 @@ body {
 
 .app-content {
   padding: 20px 24px;
-  overflow: auto;
+  /* 不用 overflow: auto，否则会成为滚动容器，导致其内的 sticky 标签栏只相对它吸顶而无法跟随页面滚动吸顶 */
+  overflow: visible;
+  min-width: 0;
 }
 
 /* ===== 页面卡片 ===== */
@@ -306,10 +308,12 @@ body {
 }
 
 /* ===== 股票详情 ===== */
+/* 视口内一屏展示：高度固定为视口剩余高度，内容滚动交给左下指标卡片内部 */
 .stock-detail-page {
   display: flex;
   flex-direction: column;
-  min-height: calc(100vh - 152px);
+  height: calc(100vh - 150px);
+  min-height: 0;
 }
 
 .stock-detail-state {
@@ -324,10 +328,11 @@ body {
   grid-template-columns: 372px minmax(0, 1fr);
   grid-template-rows: auto minmax(0, 1fr);
   grid-template-areas:
-    'info metrics'
-    'blank chart';
+    'info chart'
+    'metrics chart';
   gap: 16px;
-  min-height: calc(100vh - 152px);
+  height: 100%;
+  min-height: 0;
 }
 
 .stock-detail-card {
@@ -347,17 +352,35 @@ body {
   grid-area: info;
 }
 
+/* 左下：指标选择卡片占满左列剩余高度，内容超出时整卡内部滚动 */
 .stock-metrics-card {
   grid-area: metrics;
+  min-height: 0;
+  overflow: hidden;
 }
 
-.stock-blank-card {
-  grid-area: blank;
+.stock-metrics-card .ant-card-body {
+  min-height: 0;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #d8cdea transparent;
 }
 
+.stock-metrics-card .ant-card-body::-webkit-scrollbar {
+  width: 6px;
+}
+
+.stock-metrics-card .ant-card-body::-webkit-scrollbar-thumb {
+  border-radius: 999px;
+  background: #d8cdea;
+}
+
+/* 右侧：三张图表固定占满右列高度，一屏内全部可见 */
 .stock-chart-card {
   grid-area: chart;
-  min-height: 360px;
+  height: 100%;
+  min-height: 0;
+  overflow: hidden;
 }
 
 /* 左上：公司基本信息 */
@@ -451,7 +474,7 @@ body {
   text-overflow: ellipsis;
 }
 
-/* 右上：图表指标选择 */
+/* 左下：图表指标选择 */
 .stock-metrics__head {
   display: flex;
   flex-wrap: wrap;
@@ -521,19 +544,47 @@ body {
   color: #a29bb5;
 }
 
-.stock-metrics__report-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  margin-left: auto;
-  font-size: 12px;
-  color: #7b7490;
+/* 季度指标行业口径标签：普通行业 / 银行金融保险 */
+.stock-metrics__scope-tag {
+  padding: 1px 8px;
+  border: 1px solid rgba(124, 58, 237, 0.22);
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 18px;
+  color: #7c3aed;
+  background: #f5f0ff;
   white-space: nowrap;
-  cursor: pointer;
+  cursor: help;
 }
 
-.stock-metrics__report-switch-label {
+/* 季度指标按子分类全部展开，不内部滚动；滚动由整个指标卡片承担 */
+.stock-metrics__sections {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.stock-metrics__section-title {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin-bottom: 5px;
+  font-size: 11px;
+  font-weight: 600;
+  color: #8c869c;
+  letter-spacing: 0.2px;
+}
+
+.stock-metrics__section-title em {
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10px;
+  font-style: normal;
+  font-weight: 500;
+  line-height: 15px;
   color: #a29bb5;
+  background: #f1ecfb;
 }
 
 .stock-metrics__list {
@@ -609,25 +660,7 @@ body {
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--metric-color) 18%, transparent);
 }
 
-/* 左下：预留区域 */
-.stock-blank {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  min-height: 180px;
-  border: 1px dashed #e9e2f7;
-  border-radius: 10px;
-  background: #fcfbff;
-}
-
-.stock-blank__text {
-  font-size: 13px;
-  color: #c4bfd0;
-  letter-spacing: 2px;
-}
-
-/* 右下：ECharts 图表 */
+/* 右侧：ECharts 图表 */
 .stock-chart__head {
   display: flex;
   flex-wrap: wrap;
@@ -667,7 +700,7 @@ body {
   flex-direction: column;
   gap: 4px;
   flex: 1;
-  min-height: 620px;
+  min-height: 0;
 }
 
 /* 拆分为三张独立图表：日线在上、季度指标居中、分红送股在下，各自撑满分配的纵向空间 */
@@ -679,14 +712,78 @@ body {
   min-height: 0;
 }
 
+.stock-chart__pane-head {
+  flex: none;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 14px;
+  padding: 2px 4px 4px;
+}
+
 .stock-chart__pane-title {
   flex: none;
-  padding: 2px 4px 0;
+  padding: 0;
   font-size: 12px;
   font-weight: 600;
   line-height: 18px;
   color: #8c869c;
   letter-spacing: 0.2px;
+}
+
+/* 图上方图例：指标颜色圆点 + 指标名 */
+.stock-chart__pane-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  min-width: 0;
+}
+
+.stock-chart__legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 18px;
+  color: #5b5470;
+  white-space: nowrap;
+  cursor: default;
+}
+
+.stock-chart__legend-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+}
+
+/* 季度图右上角：报告期筛选下拉 */
+.stock-chart__pane-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.stock-chart__pane-tools-label {
+  font-size: 12px;
+  color: #8c869c;
+  white-space: nowrap;
+}
+
+.stock-chart__period-select {
+  min-width: 86px;
+}
+
+.stock-chart__pane-empty {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
+  color: #a29bb5;
 }
 
 .stock-chart__pane-chart {
@@ -744,16 +841,38 @@ body {
     grid-template-areas:
       'info'
       'metrics'
-      'chart'
-      'blank';
+      'chart';
+  }
+
+  /* 窄屏单列：恢复页面自然滚动，图表保持可读高度 */
+  .stock-detail-page {
+    height: auto;
+    min-height: calc(100vh - 150px);
+  }
+
+  .stock-detail-grid {
+    height: auto;
+  }
+
+  .stock-metrics-card {
+    overflow: visible;
+  }
+
+  .stock-metrics-card .ant-card-body {
+    overflow-y: visible;
   }
 
   .stock-chart-card {
+    height: auto;
     min-height: 420px;
   }
 
-  .stock-blank {
-    min-height: 120px;
+  .stock-chart__body {
+    min-height: 620px;
+  }
+
+  .stock-chart-card .ant-card-body {
+    overflow: visible;
   }
 }
 

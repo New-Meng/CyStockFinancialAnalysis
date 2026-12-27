@@ -87,6 +87,16 @@ export default function BasicLayout() {
   // 缓存版本：关闭标签时递增，重新打开同一页面时用新的 key 强制重新挂载
   const cacheVersionRef = useRef<Map<string, number>>(new Map())
   const getCacheVersion = (key: string) => cacheVersionRef.current.get(key) ?? 0
+  // 刷新当前标签页时的短暂 loading 态（只影响刷新按钮转圈）
+  const [refreshing, setRefreshing] = useState(false)
+  const refreshTimerRef = useRef<number | null>(null)
+
+  useEffect(
+    () => () => {
+      if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current)
+    },
+    [],
+  )
   if (activePage && outlet && !outletCacheRef.current.has(location.pathname)) {
     outletCacheRef.current.set(location.pathname, outlet)
   }
@@ -162,6 +172,20 @@ export default function BasicLayout() {
     }
   }
 
+  // 刷新标签对应的子路由：清掉该页缓存并递增缓存版本，pane 的 key 变化会重新挂载页面实例，
+  // 页面内的 useEffect 重新执行（重新拉取数据），其它标签的缓存状态不受影响
+  const handleTabRefresh = (key: string) => {
+    if (!outletCacheRef.current.has(key) && key !== location.pathname) return
+    outletCacheRef.current.delete(key)
+    cacheVersionRef.current.set(key, getCacheVersion(key) + 1)
+    setRefreshing(true)
+    if (refreshTimerRef.current !== null) window.clearTimeout(refreshTimerRef.current)
+    refreshTimerRef.current = window.setTimeout(() => {
+      setRefreshing(false)
+      refreshTimerRef.current = null
+    }, 600)
+  }
+
   return (
     <Layout className="app-shell">
       <Header className="app-header">
@@ -193,6 +217,8 @@ export default function BasicLayout() {
             activeKey={location.pathname}
             onChange={handleTabChange}
             onClose={handleTabClose}
+            onRefresh={handleTabRefresh}
+            refreshing={refreshing}
           />
 
           <div className="route-view">

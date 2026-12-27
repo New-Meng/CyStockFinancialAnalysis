@@ -44,4 +44,18 @@ interface StockIncomeStatementMapper {
         @Param("startDate") startDate: LocalDate,
         @Param("endDate") endDate: LocalDate
     ): List<Map<String, Any?>>
+
+    /**
+     * 图表聚合专用：按报告期末区间查询单只股票 report_type='1'（合并报表，累计口径）的指定列。
+     *
+     * 只 SELECT `ann_date`、`end_date` 和 columns 指定的列，避免把 100 多列都查出来；
+     * columns 必须是 [com.example.StocktKtService.model.reptilecallv2.query.StockIndicatorFields.STATEMENT_METRICS]
+     * 中用到的报表列名（Service 已校验，不接收用户输入）。
+     */
+    fun selectChartFields(
+        @Param("tsCode") tsCode: String,
+        @Param("startDate") startDate: LocalDate,
+        @Param("endDate") endDate: LocalDate,
+        @Param("columns") columns: List<String>
+    ): List<Map<String, Any?>>
 }

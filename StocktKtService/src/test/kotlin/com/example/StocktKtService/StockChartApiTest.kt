@@ -89,6 +89,20 @@ class StockChartApiTest {
                 "('IT900C.SH', '2025-01-05', '2024-12-31', 10.500000, 30.200000, 15.300000, 20.100000, 91.000000), " +
                 "('IT900C.SH', NULL, '2025-01-05', 1.100000, 2.200000, NULL, 3.300000, 4.400000)"
         )
+
+        // 利润表 / 现金流量表：图表接口按 report_type='1' 关联；report_type='2' 的行用于验证不会被混入
+        jdbcTemplate.update(
+            "INSERT INTO stock_income_statement_v2 (ts_code, ann_date, end_date, report_type, total_revenue, n_income, n_income_attr_p) VALUES " +
+                "('IT900C.SH', '2025-01-05', '2024-12-31', '1', 1000.000000, 100.000000, 90.000000), " +
+                "('IT900C.SH', '2025-01-05', '2024-12-31', '2', 999.000000, 999.000000, 999.000000), " +
+                "('IT900C.SH', NULL, '2025-01-05', '1', 500.000000, 50.000000, 45.000000)"
+        )
+        jdbcTemplate.update(
+            "INSERT INTO stock_cashflow_statement_v2 (ts_code, ann_date, end_date, report_type, n_cashflow_act) VALUES " +
+                "('IT900C.SH', '2025-01-05', '2024-12-31', '1', 120.000000), " +
+                "('IT900C.SH', '2025-01-05', '2024-12-31', '2', 999.000000), " +
+                "('IT900C.SH', NULL, '2025-01-05', '1', 60.000000)"
+        )
     }
 
     @AfterEach
@@ -97,6 +111,8 @@ class StockChartApiTest {
         jdbcTemplate.update("DELETE FROM stock_share_out_bonus_v2 WHERE ts_code = 'IT900C.SH'")
         jdbcTemplate.update("DELETE FROM stock_shareholder_total_v2 WHERE ts_code = 'IT900C.SH'")
         jdbcTemplate.update("DELETE FROM stock_financial_indicator_v2 WHERE ts_code = 'IT900C.SH'")
+        jdbcTemplate.update("DELETE FROM stock_income_statement_v2 WHERE ts_code = 'IT900C.SH'")
+        jdbcTemplate.update("DELETE FROM stock_cashflow_statement_v2 WHERE ts_code = 'IT900C.SH'")
         jdbcTemplate.update("DELETE FROM stock_code_name_v2 WHERE ts_code = 'IT900C.SH'")
     }
 
@@ -202,6 +218,72 @@ class StockChartApiTest {
         assertTrue(indicators[1]["values"].has("netprofit_yoy"))
         assertTrue(indicators[1]["values"]["netprofit_yoy"].isNull)
         assertEquals(1.1, indicators[1]["values"]["eps"].asDouble(), 0.0001)
+    }
+
+    @Test
+    fun `报表关联字段按报告期合并并计算净现比`() {
+        val res = chart(
+            tsCode = "IT900C.SH",
+            startDate = "2024-12-01",
+            endDate = "2025-01-31",
+            metrics = "eps,n_income_attr_p,total_revenue,n_income,n_cashflow_act,ocf_to_n_income"
+        )
+        assertEquals(200, res["code"].asInt())
+        val indicators = res["data"]["indicators"]
+        // 指标表与利润表/现金流量表按 end_date 合并成同一批点
+        assertEquals(2, indicators.size())
+
+        // 第一期：只取 report_type='1'（合并报表），忽略 report_type='2' 的 999
+        val first = indicators[0]["values"]
+        assertEquals(10.5, first["eps"].asDouble(), 0.0001)
+        assertEquals(90.0, first["n_income_attr_p"].asDouble(), 0.0001)
+        assertEquals(1000.0, first["total_revenue"].asDouble(), 0.0001)
+        assertEquals(100.0, first["n_income"].asDouble(), 0.0001)
+        assertEquals(120.0, first["n_cashflow_act"].asDouble(), 0.0001)
+        // 净现比 = 120 / 100 = 1.2
+        assertEquals(1.2, first["ocf_to_n_income"].asDouble(), 0.0001)
+
+        // 第二期：指标表无 ann_date，利润表/现金流量表也无 ann_date，仍可正常返回报表字段
+        assertEquals("2025-01-05", indicators[1]["endDate"].asText())
+        assertTrue(indicators[1]["annDate"].isNull)
+        val second = indicators[1]["values"]
+        assertEquals(1.1, second["eps"].asDouble(), 0.0001)
+        assertEquals(45.0, second["n_income_attr_p"].asDouble(), 0.0001)
+        assertEquals(500.0, second["total_revenue"].asDouble(), 0.0001)
+        assertEquals(60.0, second["n_cashflow_act"].asDouble(), 0.0001)
+        // 净现比 = 60 / 50 = 1.2
+        assertEquals(1.2, second["ocf_to_n_income"].asDouble(), 0.0001)
+    }
+
+    @Test
+    fun `股东人数从股东人数表按报告期合并`() {
+        val res = chart(
+            tsCode = "IT900C.SH",
+            startDate = "2024-12-01",
+            endDate = "2025-01-31",
+            metrics = "eps,holder_num"
+        )
+        assertEquals(200, res["code"].asInt())
+        val indicators = res["data"]["indicators"]
+        // 报告期取指标表与股东人数表的并集：2024-12-31（仅指标）、2025-01-03（仅股东人数）、2025-01-05（两者都有）
+        assertEquals(3, indicators.size())
+        assertEquals(
+            listOf("2024-12-31", "2025-01-03", "2025-01-05"),
+            indicators.map { it["endDate"].asText() }
+        )
+
+        // 指标表独有报告期：股东人数为 null
+        assertEquals(10.5, indicators[0]["values"]["eps"].asDouble(), 0.0001)
+        assertTrue(indicators[0]["values"]["holder_num"].isNull)
+
+        // 股东人数表独有报告期：eps 为 null，公告日回退到股东人数表 ann_date
+        assertTrue(indicators[1]["values"]["eps"].isNull)
+        assertEquals(1000, indicators[1]["values"]["holder_num"].asInt())
+        assertEquals("2025-01-04", indicators[1]["annDate"].asText())
+
+        // 两表同报告期：各自取值
+        assertEquals(1.1, indicators[2]["values"]["eps"].asDouble(), 0.0001)
+        assertEquals(2000, indicators[2]["values"]["holder_num"].asInt())
     }
 
     @Test

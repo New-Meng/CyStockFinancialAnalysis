@@ -252,4 +252,22 @@
         ORDER BY end_date ASC, report_type ASC
     </select>
 
+    <!--
+      图表聚合：固定 report_type='1'（合并报表，累计口径），只取 ann_date / end_date 和指定列。
+      columns 来自 Service 白名单校验后的字段（n_cashflow_act），用反引号包列名。
+    -->
+    <select id="selectChartFields" resultType="java.util.LinkedHashMap">
+        SELECT DATE_FORMAT(ann_date, '%Y-%m-%d') AS ann_date,
+               DATE_FORMAT(end_date, '%Y-%m-%d') AS end_date
+               <foreach collection="columns" item="col">
+                   , `${col}` AS `${col}`
+               </foreach>
+        FROM stock_cashflow_statement_v2
+        WHERE ts_code = #{tsCode,jdbcType=VARCHAR}
+          AND report_type = '1'
+          AND end_date &gt;= #{startDate,jdbcType=DATE}
+          AND end_date &lt;= #{endDate,jdbcType=DATE}
+        ORDER BY end_date ASC
+    </select>
+
 </mapper>

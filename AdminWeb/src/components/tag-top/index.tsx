@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from 'react'
-import { Tabs } from 'antd'
+import { Button, Tabs, Tooltip } from 'antd'
+import { ReloadOutlined } from '@ant-design/icons'
 import './index.css'
 
 /** 单个标签页配置 */
@@ -23,6 +24,10 @@ export interface TagTopProps {
   onChange: (key: string) => void
   /** 关闭标签回调 */
   onClose: (key: string) => void
+  /** 刷新标签回调（刷新当前激活的子路由页面） */
+  onRefresh?: (key: string) => void
+  /** 是否正在刷新（按钮转圈 + 禁用） */
+  refreshing?: boolean
   className?: string
   style?: CSSProperties
 }
@@ -30,7 +35,8 @@ export interface TagTopProps {
 /**
  * 标签页导航条（tag-top）
  *
- * 放在内容路由上方，记录打开过的页面：点击标签切换、点击 × 关闭。
+ * 固定在页面顶部，记录打开过的页面：点击标签切换、点击 × 关闭。
+ * 右侧提供刷新按钮，点击后刷新当前激活标签对应的子路由（重新挂载页面）。
  * 与路由缓存配合使用时，切换标签只隐藏/显示已挂载的页面，不会丢失页面状态。
  */
 export default function TagTop({
@@ -38,6 +44,8 @@ export default function TagTop({
   activeKey,
   onChange,
   onClose,
+  onRefresh,
+  refreshing = false,
   className,
   style,
 }: TagTopProps) {
@@ -49,6 +57,21 @@ export default function TagTop({
         size="small"
         activeKey={activeKey}
         onChange={onChange}
+        tabBarExtraContent={
+          onRefresh ? (
+            <Tooltip title="刷新当前页面">
+              <Button
+                className="tag-top__refresh"
+                type="text"
+                size="small"
+                icon={<ReloadOutlined spin={refreshing} />}
+                disabled={!activeKey || refreshing}
+                aria-label="刷新当前页面"
+                onClick={() => onRefresh(activeKey)}
+              />
+            </Tooltip>
+          ) : undefined
+        }
         onEdit={(targetKey, action) => {
           if (action === 'remove' && typeof targetKey === 'string') {
             onClose(targetKey)

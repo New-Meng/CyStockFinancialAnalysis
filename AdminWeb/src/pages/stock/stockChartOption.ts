@@ -3,16 +3,15 @@ import type {
   StockChartData,
   StockDividendPoint,
   StockPricePoint,
-  StockStatementRow,
-  StockStatementsData,
 } from '../../api/stock'
 import {
   STOCK_CHART_AXES,
   STOCK_CHART_METRICS,
+  matchesQuarterlyReportPeriod,
+  type QuarterlyReportPeriod,
   type StockChartAxisKey,
   type StockChartGroupKey,
   type StockChartMetricConfig,
-  type StockReportType,
 } from '../../constants/stockChart'
 
 interface SeriesEntry {
@@ -26,11 +25,31 @@ interface TooltipParam {
   dataIndex?: number
 }
 
+/** 图上方图例项：指标颜色圆点 + 简称（悬浮展示全称/口径） */
+export interface StockChartLegendItem {
+  key: string
+  label: string
+  fullName?: string
+  color: string
+}
+
 /** 拆分后的三张图表 option：日线在上、季度指标居中、分红送股在下，无数据的图表为 null */
 export interface StockChartOptions {
   daily: EChartsCoreOption | null
   quarterly: EChartsCoreOption | null
   dividend: EChartsCoreOption | null
+  /** 每张图当前实际绘制的指标图例（与系列颜色一致，按图内顺序） */
+  legends: Record<StockChartGroupKey, StockChartLegendItem[]>
+}
+
+/** 从当前图实际绘制的系列生成图例项 */
+function toLegendItems(entries: SeriesEntry[]): StockChartLegendItem[] {
+  return entries.map(({ metric }) => ({
+    key: metric.key,
+    label: metric.label,
+    fullName: metric.fullName,
+    color: metric.color,
+  }))
 }
 
 /** 数字展示：千分位 + 最多两位小数（tooltip 用） */
@@ -45,16 +64,6 @@ function formatCompactAxis(value: number): string {
   if (abs >= 1e8) return `${Number((value / 1e8).toFixed(2))}亿`
   if (abs >= 1e4) return `${Number((value / 1e4).toFixed(1))}万`
   return String(value)
-}
-
-/** 财报数据来源 → statements 接口对应列表字段 */
-const STATEMENT_LIST_KEY: Record<
-  'income' | 'balance' | 'cashflow',
-  'incomeStatements' | 'balanceSheets' | 'cashflowStatements'
-> = {
-  income: 'incomeStatements',
-  balance: 'balanceSheets',
-  cashflow: 'cashflowStatements',
 }
 
 /** 数值转换 + 倍率缩放；空值 / 非数字返回 null */
@@ -85,35 +94,6 @@ function formatQuarterLabel(endDate: string): string {
   return `${match[1]}Q${Math.ceil(month / 3)}`
 }
 
-/**
- * 三大报表按报告类型筛选：
- * - 利润表 / 现金流量表是期间累计数，严格保留 report_type 等于所选口径（1 合并报表 / 2 单季合并）的行；
- * - 资产负债表是时点余额表，不分累计/单季，不按 report_type 过滤（历史库同时有 1/2 时优先取合并报表）；
- * 同一报告期只保留一条。
- */
-function pickReportRows(
-  rows: StockStatementRow[],
-  reportType: StockReportType,
-  source: 'income' | 'balance' | 'cashflow',
-): StockStatementRow[] {
-  const byEndDate = new Map<string, StockStatementRow>()
-  rows.forEach((row) => {
-    if (!row.end_date) return
-    if (source !== 'balance' && String(row.report_type ?? '') !== reportType) return
-    const existing = byEndDate.get(row.end_date)
-    if (!existing) {
-      byEndDate.set(row.end_date, row)
-    } else if (
-      source === 'balance' &&
-      String(existing.report_type ?? '') !== '1' &&
-      String(row.report_type ?? '') === '1'
-    ) {
-      byEndDate.set(row.end_date, row)
-    }
-  })
-  return [...byEndDate.values()]
-}
-
 /** 日线指标：以全部交易日为 X 轴，按每日指标逐日取值 */
 function collectDailyEntries(data: StockChartData, selectedKeys: string[]): SeriesEntry[] {
   const dates = data.priceSeries.map((item) => item.tradeDate)
@@ -138,14 +118,13 @@ function collectDailyEntries(data: StockChartData, selectedKeys: string[]): Seri
 }
 
 /**
- * 季度指标（财务指标 + 三大报表）：X 轴取所选指标涉及的全部报告期（按季度分类），
+ * 季度指标（财务指标 stock_financial_indicator_v2）：X 轴取所选指标涉及的全部报告期（按季度分类），
  * 每个报告期就是一个刻度，稀疏数据不再是"锁在交易日海里点不到"的小点。
  */
 function collectQuarterlyChart(
   data: StockChartData,
-  statements: StockStatementsData | null | undefined,
   selectedKeys: string[],
-  reportType: StockReportType,
+  period: QuarterlyReportPeriod = 'all',
 ): { categories: string[]; entries: SeriesEntry[] } {
   const selectedSet = new Set(selectedKeys)
   const metrics = STOCK_CHART_METRICS.filter(
@@ -157,27 +136,14 @@ function collectQuarterlyChart(
   metrics.forEach((metric) => {
     const byDate = new Map<string, number>()
     const scale = metric.scale ?? 1
-    const put = (endDate: string | undefined, raw: unknown) => {
-      const value = toScaled(raw, scale)
-      if (!endDate || value === null) return
-      byDate.set(endDate, value)
-      allDates.add(endDate)
-    }
-
-    if (metric.source === 'indicator') {
-      data.indicators.forEach((item) => {
-        put(item.endDate, item.values[metric.field])
-      })
-    } else if (
-      metric.source === 'income' ||
-      metric.source === 'balance' ||
-      metric.source === 'cashflow'
-    ) {
-      const rows = statements?.[STATEMENT_LIST_KEY[metric.source]] ?? []
-      pickReportRows(rows, reportType, metric.source).forEach((row) => {
-        put(row.end_date, row[metric.field])
-      })
-    }
+    data.indicators.forEach((item) => {
+      // 按报告期筛选：只保留所选报告期（Q1 / 中报 / Q3 / 年报）的数据
+      if (!matchesQuarterlyReportPeriod(item.endDate, period)) return
+      const value = toScaled(item.values[metric.field], scale)
+      if (value === null) return
+      byDate.set(item.endDate, value)
+      allDates.add(item.endDate)
+    })
     perMetric.set(metric.key, byDate)
   })
 
@@ -416,8 +382,9 @@ function buildChartOption(plan: ChartPlan): EChartsCoreOption {
           .map(({ metric, data: values }) => {
             const value = values[dataIndex]
             if (value === null || value === undefined) return ''
-            const label =
-              plan.key === 'daily' ? metric.label : `${metric.tableLabel} · ${metric.label}`
+            // 季度 / 分红指标：短名 +（全称或计算口径），与指标芯片悬浮提示保持一致
+            const name = metric.fullName ? `${metric.label}（${metric.fullName}）` : metric.label
+            const label = plan.key === 'daily' ? name : `${metric.tableLabel} · ${name}`
             return (
               `<div style="display:flex;align-items:flex-start;gap:18px;justify-content:space-between;line-height:22px">` +
               `<span style="display:inline-flex;align-items:center;gap:6px;min-width:0;white-space:normal">` +
@@ -458,20 +425,23 @@ function buildChartOption(plan: ChartPlan): EChartsCoreOption {
  * 构建股票详情页的图表 option（拆分为三张完全独立的图表）
  *
  * - 日线图：每日指标（行情 / 估值 / 股本市值），X 轴为交易日
- * - 季度指标图：财务指标 + 三大报表，X 轴按报告期（季度）分类，每个季度一个刻度，容易 hover / 点击
+ * - 季度指标图：财务指标（stock_financial_indicator_v2 基本面指标），X 轴按报告期（季度）分类，每个季度一个刻度，容易 hover / 点击
  * - 分红送股图：分红送股事件独立成图，X 轴只放事件日（除权除息日），柱宽更宽、事件易点中
  * - 三张图各自维护时间轴与缩放（各自带 inside + slider 缩放），左右留白各按自身坐标轴数量计算
  * - 每张图内按单位分 Y 轴（左轴 1 条 + 右轴错位），各组指标勾选互不影响
- * - 利润表 / 现金流量表按 reportType 筛选：'1' 合并报表 / '2' 单季合并；资产负债表是时点余额，不区分口径
  * - 某组所选指标均无数据时对应 option 为 null，由页面展示空态
  */
 export function buildStockChartOptions(
   data: StockChartData,
   selected: Record<StockChartGroupKey, string[]>,
-  statements?: StockStatementsData | null,
-  reportType: StockReportType = '2',
+  quarterlyPeriod: QuarterlyReportPeriod = 'all',
 ): StockChartOptions {
-  const options: StockChartOptions = { daily: null, quarterly: null, dividend: null }
+  const options: StockChartOptions = {
+    daily: null,
+    quarterly: null,
+    dividend: null,
+    legends: { daily: [], quarterly: [], dividend: [] },
+  }
 
   // 日线：交易日分类轴
   const dailyDates = data.priceSeries.map((item) => item.tradeDate)
@@ -484,22 +454,24 @@ export function buildStockChartOptions(
         entries,
         zoomMinSpan: 5,
       })
+      options.legends.daily = toLegendItems(entries)
     }
   }
 
-  // 季度指标：报告期分类轴（季度刻度）
-  const quarterly = collectQuarterlyChart(
-    data,
-    statements,
-    selected.quarterly ?? [],
-    reportType,
-  )
+  // 季度指标：报告期分类轴（季度刻度）；选定单一报告期时横轴只显示年份，便于跨年对比
+  const quarterly = collectQuarterlyChart(data, selected.quarterly ?? [], quarterlyPeriod)
   if (quarterly.entries.length > 0) {
     options.quarterly = buildChartOption({
       key: 'quarterly',
       categories: quarterly.categories,
       entries: quarterly.entries,
-      axisLabel: formatQuarterLabel,
+      axisLabel:
+        quarterlyPeriod === 'all'
+          ? formatQuarterLabel
+          : (value: string) => {
+              const match = /^(\d{4})/.exec(value)
+              return match ? match[1] : value
+            },
       tooltipTitle: (value) => {
         const quarter = formatQuarterLabel(value)
         return quarter === value ? value : `${quarter}（${value}）`
@@ -507,6 +479,7 @@ export function buildStockChartOptions(
       barMaxWidth: 14,
       zoomMinSpan: 4,
     })
+    options.legends.quarterly = toLegendItems(quarterly.entries)
   }
 
   // 分红送股：只放事件日的分类轴，柱宽放大便于点击
@@ -519,6 +492,7 @@ export function buildStockChartOptions(
       barMaxWidth: 26,
       zoomMinSpan: 5,
     })
+    options.legends.dividend = toLegendItems(dividend.entries)
   }
 
   return options

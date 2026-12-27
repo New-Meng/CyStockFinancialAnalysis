@@ -114,7 +114,11 @@ class StockQueryController(
             "（END=不晚于原始日期的最近交易日；ANN=不早于公告日的第一个交易日，ann_date 缺失回退报告期末；" +
             "分红固定按除权除息日向下取整），前端直接按 alignDate 关联 tradeDate 即可，无需自己处理非交易日。" +
             "日期支持 yyyy-MM-dd / yyyyMMdd；startDate 不传默认 endDate 往前 3 年，endDate 不传默认今天；" +
-            "metrics 为逗号分隔的指标列名（snake_case 白名单，最多 20 个，不传取默认 eps,roe,netprofit_yoy,debt_to_assets）。" +
+            "metrics 为逗号分隔的指标列名（snake_case 白名单，最多 20 个，不传取默认 eps,roe,netprofit_yoy,debt_to_assets）；" +
+            "白名单除 stock_financial_indicator_v2 的指标列外，还支持按 (ts_code, end_date) 关联利润表/现金流量表（report_type='1'）的字段：" +
+            "n_income_attr_p（归母净利润）、total_revenue（营业总收入）、n_cashflow_act（经营活动现金流净额）、n_income（净利润）、" +
+            "ocf_to_n_income（净现比 = 经营活动现金流净额 / 净利润）；" +
+            "holder_num（股东人数）按 (ts_code, end_date) 取自股东人数表 stock_shareholder_total_v2。" +
             "注意：close 是不复权价，分红除权日会自然跳空；表内无开高低收，不能画 K 线。"
     )
     @GetMapping("/chart")
@@ -130,6 +134,8 @@ class StockQueryController(
 
         @Parameter(
             description = "关键指标字段，逗号分隔，取 stock_financial_indicator_v2 的指标列名（snake_case），最多 20 个；" +
+                "另支持报表关联字段 n_income_attr_p / total_revenue / n_cashflow_act / n_income / ocf_to_n_income " +
+                "与股东人数 holder_num；" +
                 "不传默认 eps,roe,netprofit_yoy,debt_to_assets；传白名单外的名字返回 400",
             example = "eps,roe,netprofit_yoy,debt_to_assets"
         )

@@ -182,4 +182,36 @@ object StockIndicatorFields {
 
     /** 图表接口不传 metrics 时的默认指标：每股收益、净资产收益率、归母净利润同比、资产负债率 */
     val DEFAULT_METRICS: List<String> = listOf("eps", "roe", "netprofit_yoy", "debt_to_assets")
+
+    /**
+     * 图表接口额外支持的「三大报表关联 + 衍生」字段（指标表里没有绝对额，需关联利润表 / 现金流量表）。
+     *
+     * 取数口径：利润表 stock_income_statement_v2、现金流量表 stock_cashflow_statement_v2，
+     * 固定按 report_type = '1'（合并报表，累计口径）且 (ts_code, end_date) 与指标行对齐。
+     *  - n_income_attr_p：归母净利润（利润表）
+     *  - n_income：净利润（利润表，净现比的分母）
+     *  - total_revenue：营业总收入（利润表）
+     *  - n_cashflow_act：经营活动现金流净额（现金流量表）
+     *  - ocf_to_n_income：净现比 = 经营活动现金流净额 / 净利润（现金流量表 + 利润表联合计算，单位「倍」）
+     */
+    val STATEMENT_METRICS: Set<String> = linkedSetOf(
+        "n_income_attr_p",
+        "n_income",
+        "total_revenue",
+        "n_cashflow_act",
+        "ocf_to_n_income",
+    )
+
+    /**
+     * 图表接口额外支持的「股东人数」字段（指标表没有，从股东人数表取）。
+     *
+     * 取数口径：stock_shareholder_total_v2，按 (ts_code, end_date) 与指标行对齐；
+     *  - holder_num：股东户数（户）
+     */
+    val SHAREHOLDER_METRICS: Set<String> = linkedSetOf(
+        "holder_num",
+    )
+
+    /** 图表接口允许通过 metrics 传入的全部字段：指标表列 + 报表关联/衍生字段 + 股东人数 */
+    val CHART_ALLOWED: Set<String> = ALL + STATEMENT_METRICS + SHAREHOLDER_METRICS
 }
