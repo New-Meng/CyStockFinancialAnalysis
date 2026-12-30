@@ -42,13 +42,15 @@ class SyncTaskController(
             "INCOME_STATEMENT（利润表，按股票逐只同步，合并报表 report_type=1 与单季合并 report_type=2 一起落库）、" +
             "BALANCE_SHEET（资产负债表，同上两种报表口径一起落库）、" +
             "CASHFLOW_STATEMENT（现金流量表，同上两种报表口径一起落库）、" +
-            "INDUSTRY（申万行业：一次全量快照，1 条明细 ALL，内部依次同步行业分类树 + 当前成分股(is_new=Y)，两张表各自整表替换，不推进水位）；" +
+            "INDUSTRY（申万行业：一次全量快照，1 条明细 ALL，内部依次同步行业分类树 + 当前成分股(is_new=Y)，两张表各自整表替换，不推进水位）、" +
+            "DERIVED_METRIC（衍生指标：纯本地重算，不调上游；按季度末报告期一期一条明细，从本地分红送股、利润表(report_type=1)、每日指标重算该期 fenhongtotal 分红总额(元，税前) 与 fenhonglv 分红率(%) 并写回 stock_financial_indicator_v2，可反复重跑，不推进水位）；" +
             "按股票逐只展开的 5 类都以 stock_code_name_v2 为名单（一只股票一条明细）。" +
             "startDate/endDate 除整表快照类（STOCK_BASIC / INDUSTRY）外都接收：" +
             "格式 YYYYMMDD，startDate 不传默认 20150101，endDate 不传默认今天（晚于今天按今天截断）；" +
             "三大报表的窗口会写进每条明细原样透传上游（利润表是报告期区间，资产负债表 / 现金流量表是公告日区间）；" +
             "SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 不传日期 = 全量按股票逐只（syncMode=FULL），传了日期 = 按公告日（ann_date）逐日展开、每天一条全市场明细（分红每天两条：ann_date + imp_ann_date 双通道，syncMode=RANGE）；" +
-            "整任务成功后水位记录到窗口止日（不传日期时为创建当天）。STOCK_BASIC / INDUSTRY 不接受时间参数，传了返回 400"
+            "整任务成功后水位记录到窗口止日（不传日期时为创建当天）；STOCK_BASIC / INDUSTRY / DERIVED_METRIC 不推进水位" +
+            "（前两者不接受时间参数，传了返回 400；DERIVED_METRIC 的日期窗口为报告期区间，按季度末展开）"
     )
     @PostMapping("/create")
     fun create(
@@ -56,7 +58,7 @@ class SyncTaskController(
         @RequestParam("taskName", required = false) taskName: String?,
 
         @Parameter(
-            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY",
+            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY / DERIVED_METRIC",
             example = "PRICE_DAILY"
         )
         @RequestParam("taskType", required = false) taskType: String?,
@@ -73,14 +75,14 @@ class SyncTaskController(
         operationId = "getSyncCheckpointV2",
         description = "按任务类型查询 sync_checkpoint_v2 里最近一次成功同步留下的水位（data_type=taskType、scope_key=ALL）。" +
             "前端切换任务类型时调用：把 cursorDate（yyyy-MM-dd，水位当天，重叠一天防漏）回填到开始日期，结束日期保持今天，" +
-            "再走 /create 创建任务。除 STOCK_BASIC 外均支持按水位增量更新（supportsIncremental=true；三大报表的 cursorDate 为上次任务窗口止日；" +
+            "再走 /create 创建任务。除 STOCK_BASIC / DERIVED_METRIC 外均支持按水位增量更新（supportsIncremental=true；三大报表的 cursorDate 为上次任务窗口止日；" +
             "SHAREHOLDER_TOTAL / SHARE_OUT_BONUS 的 cursorDate 为上次全量/区间更新覆盖到的公告日，前端由开关决定是否按该水位发起区间更新）；" +
             "无水位记录时 cursorDate 等字段为 null，前端按全量默认窗口处理"
     )
     @GetMapping("/checkpoint")
     fun checkpoint(
         @Parameter(
-            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY",
+            description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY / DERIVED_METRIC",
             example = "PRICE_DAILY"
         )
         @RequestParam("taskType", required = false) taskType: String?
@@ -184,7 +186,7 @@ class SyncTaskController(
         @Parameter(description = "状态过滤：PENDING / RUNNING / PAUSED / SUCCESS / PARTIAL_SUCCESS / FAILED / CANCELED")
         @RequestParam("status", required = false) status: String?,
 
-        @Parameter(description = "任务类型过滤：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY")
+        @Parameter(description = "任务类型过滤：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY / DERIVED_METRIC")
         @RequestParam("taskType", required = false) taskType: String?,
 
         @Parameter(description = "创建时间起（含），支持 yyyy-MM-dd / yyyy-MM-dd HH:mm:ss / yyyyMMdd", example = "2026-12-01")

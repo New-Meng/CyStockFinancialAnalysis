@@ -273,7 +273,9 @@ CREATE TABLE IF NOT EXISTS `stock_sync_batch_cursor`
 --
 -- 与 stock_financial_indicator 的差别不是「加了几列」，而是**表形态完全不同**：
 --   · v1 是东财口径的**长表**：一行 = 一个报告期 × 一个指标（metric_name / metric_value）；
---   · v2 是 tushare 原生**宽表**：一行 = 一个报告期，163 个指标各占一列。
+--   · v2 是 tushare 原生**宽表**：一行 = 一个报告期，163 个上游指标各占一列；
+--     末尾另有 2 个本地衍生指标列（fenhongtotal / fenhonglv），由 DERIVED_METRIC 任务按报告期重算写回，
+--     不参与上游 upsert（upsert 的列清单里不含它们，不会被覆盖）。
 -- 宽表更贴上游、按报告期查询不用行转列；代价是列多，新增指标要 ALTER TABLE，
 -- 所以两张表并存而不是在一张表里做兼容。
 --
@@ -456,6 +458,9 @@ CREATE TABLE IF NOT EXISTS `stock_financial_indicator_v2`
     `q_profit_qoq`          DECIMAL(28, 6)          DEFAULT NULL COMMENT '净利润环比增长率（%，单季度）',
     `q_netprofit_yoy`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母净利润同比增长率（%，单季度）',
     `q_netprofit_qoq`       DECIMAL(28, 6)          DEFAULT NULL COMMENT '归母净利润环比增长率（%，单季度）',
+    -- 以下两列是本地衍生指标（非 tushare 字段），由衍生指标同步任务按报告期重算写回
+    `fenhongtotal`          DECIMAL(24, 4)          DEFAULT NULL COMMENT '现金分红总额（元，税前：每股派现×股权登记日总股本）',
+    `fenhonglv`             DECIMAL(20, 6)          DEFAULT NULL COMMENT '分红率（%）：现金分红总额/归母净利润×100',
     `update_flag` VARCHAR(8)              DEFAULT NULL COMMENT '更新标识',
     `created_at`  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP COMMENT '创建时间',
     `updated_at`  DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP COMMENT '更新时间',
@@ -647,6 +652,46 @@ CALL `sp_add_index_if_absent`('stock_shareholder_total_v2',   'idx_end_ts_holder
 CALL `sp_add_index_if_absent`('stock_share_out_bonus_v2',     'idx_proc_ex',       '`div_proc`, `ex_date`');
 
 DROP PROCEDURE IF EXISTS `sp_add_index_if_absent`;
+
+
+-- ============================================================================
+-- 衍生指标列补列（幂等，可反复执行）
+--
+-- 同样因为 CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+-- 已建库需要靠下面的 ALTER 补 fenhongtotal / fenhonglv 两列。
+-- 不支持 DELIMITER 的客户端可直接执行：
+--   ALTER TABLE stock_financial_indicator_v2
+--       ADD COLUMN fenhongtotal DECIMAL(24,4) DEFAULT NULL COMMENT '现金分红总额（元，税前）' AFTER q_netprofit_qoq,
+--       ADD COLUMN fenhonglv DECIMAL(20,6) DEFAULT NULL COMMENT '分红率（%）：现金分红总额/归母净利润×100' AFTER fenhongtotal;
+-- 重复执行会报 1060 Duplicate column name，忽略即可。
+-- ============================================================================
+DROP PROCEDURE IF EXISTS `sp_add_column_if_absent`;
+
+DELIMITER $$
+
+CREATE PROCEDURE `sp_add_column_if_absent`(
+    IN p_table VARCHAR(64), IN p_column VARCHAR(64), IN p_definition VARCHAR(1024))
+BEGIN
+    IF NOT EXISTS (SELECT 1
+                   FROM information_schema.COLUMNS
+                   WHERE TABLE_SCHEMA = DATABASE()
+                     AND TABLE_NAME = p_table
+                     AND COLUMN_NAME = p_column) THEN
+        SET @ddl = CONCAT('ALTER TABLE `', p_table, '` ADD COLUMN `', p_column, '` ', p_definition);
+        PREPARE stmt FROM @ddl;
+        EXECUTE stmt;
+        DEALLOCATE PREPARE stmt;
+    END IF;
+END$$
+
+DELIMITER ;
+
+CALL `sp_add_column_if_absent`('stock_financial_indicator_v2', 'fenhongtotal',
+    'DECIMAL(24, 4) DEFAULT NULL COMMENT ''现金分红总额（元，税前：每股派现×股权登记日总股本）'' AFTER q_netprofit_qoq');
+CALL `sp_add_column_if_absent`('stock_financial_indicator_v2', 'fenhonglv',
+    'DECIMAL(20, 6) DEFAULT NULL COMMENT ''分红率（%）：现金分红总额/归母净利润×100'' AFTER fenhongtotal');
+
+DROP PROCEDURE IF EXISTS `sp_add_column_if_absent`;
 
 
 -- ============================================================================

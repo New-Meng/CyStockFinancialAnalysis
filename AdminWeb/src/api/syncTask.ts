@@ -21,6 +21,7 @@ export type SyncTaskType =
   | 'BALANCE_SHEET'
   | 'CASHFLOW_STATEMENT'
   | 'INDUSTRY'
+  | 'DERIVED_METRIC'
 
 /** 同步任务快照（列表 / 状态接口统一出参） */
 export interface SyncTaskSnapshot {

@@ -8,8 +8,9 @@ import java.time.LocalDate
  *
  * 与 v1 的 [com.example.StocktKtService.mybatis.entity.reptilecall.StockFinancialIndicatorEntity]
  * 是两种表形态：v1 是「报告期 × 指标」的长表，本实体是 tushare fina_indicator 的**宽表**——
- * 一行就是一个报告期，163 个指标各一个字段。字段名与 Python 侧 StockIndicatorItem 一一对应，
- * 不做裁剪、不做单位换算，落库即上游原值。
+ * 一行就是一个报告期，163 个上游指标各一个字段，末尾另有 2 个本地衍生指标（fenhongtotal / fenhonglv）。
+ * 上游字段不做裁剪、不做单位换算，落库即上游原值；两个衍生列由衍生指标同步任务写回，
+ * 不参与 upsertBatch 的列清单，因此不会被上游同步覆盖。
  *
  * 数值字段一律 BigDecimal?：tushare 返回的 JSON number 可能带多位小数（如 roe_waa=24.64），
  * 用 Double 会引入二进制误差，而列类型是 DECIMAL(28,6)，用 BigDecimal 才对得上。
@@ -523,6 +524,12 @@ data class StockFinancialIndicatorEntity(
 
     /** 归母净利润环比增长率（%，单季度）。 */
     var qNetprofitQoq: BigDecimal? = null,
+
+    /** 现金分红总额（元，税前）：每股派现 × 股权登记日前最近交易日总股本；本地衍生指标。 */
+    var fenhongtotal: BigDecimal? = null,
+
+    /** 分红率（%）：现金分红总额 / 同期归母净利润 × 100；净利润 ≤ 0 或未分红为 NULL。 */
+    var fenhonglv: BigDecimal? = null,
 
     /** 更新标识 */
     var updateFlag: String? = null

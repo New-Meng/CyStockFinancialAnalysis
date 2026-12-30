@@ -28,6 +28,7 @@ import java.time.format.DateTimeParseException
  * 一次请求把「基准 + 点缀」四类数据取齐，前端用同一套基准序列直接喂 ECharts：
  *  - priceSeries：stock_price_daily_v2 的每个交易日收盘价（不复权），作为基准 X 轴；
  *  - dividends：stock_share_out_bonus_v2 只取 div_proc='实施'，按除权除息日对齐到最近交易日；
+ *    并按分红的报告期末 end_date 关联指标表的 fenhongtotal（分红总额，元）/ fenhonglv（分红率，%）两个衍生列；
  *  - shareholders：stock_shareholder_total_v2，按报告期末筛区间，按 indicatorDateType 对齐；
  *  - indicators：stock_financial_indicator_v2，只查 metrics 指定的列（白名单，最多 20 个）；
  *    其中绝对额 / 衍生字段按 (ts_code, end_date) 关联利润表（report_type='1'）与现金流量表（report_type='1'）实时取值：
@@ -112,11 +113,27 @@ class StockChartService(
             )
         }
 
-        // 分红送股：SQL 已固定 div_proc='实施' 并按 COALESCE(ex_date, record_date) 筛区间
-        val dividends = stockShareOutBonusMapper.selectImplementedRange(tsCodeNorm, start, end).mapNotNull { e ->
+        // 分红送股：SQL 已固定 div_proc='实施' 并按 COALESCE(ex_date, record_date) 筛区间。
+        // 分红率 / 分红总额（fenhonglv / fenhongtotal）是本地衍生指标，存在指标表里、按报告期末对齐，
+        // 这里按分红的 end_date 去指标表取（区间取分红 end_date 的最小~最大，避免 ex_date 在窗口早期而报告期在窗口之前时漏取）。
+        val bonusRows = stockShareOutBonusMapper.selectImplementedRange(tsCodeNorm, start, end)
+        val bonusEndDates = bonusRows.mapNotNull { it.endDate }.distinct().sorted()
+        val dividendMetricsByEndDate: Map<String, Map<String, Any?>> = if (bonusEndDates.isEmpty()) {
+            emptyMap()
+        } else {
+            stockFinancialIndicatorMapper.selectIndicatorRows(
+                tsCodeNorm,
+                bonusEndDates.first(),
+                bonusEndDates.last(),
+                DIVIDEND_METRIC_COLUMNS
+            ).associateBy { it["end_date"] as? String ?: "" }
+        }
+        val dividends = bonusRows.mapNotNull { e ->
             val rawDate = e.exDate ?: e.recordDate ?: return@mapNotNull null
+            val endDateStr = e.endDate?.toString()
+            val metricRow = endDateStr?.let { dividendMetricsByEndDate[it] }
             StockDividendPoint(
-                endDate = e.endDate?.toString().orEmpty(),
+                endDate = endDateStr.orEmpty(),
                 divProc = e.divProc,
                 exDate = e.exDate?.toString(),
                 recordDate = e.recordDate?.toString(),
@@ -126,7 +143,9 @@ class StockChartService(
                 stkBoRate = e.stkBoRate,
                 stkCoRate = e.stkCoRate,
                 cashDiv = e.cashDiv,
-                cashDivTax = e.cashDivTax
+                cashDivTax = e.cashDivTax,
+                fenhongtotal = metricRow?.get("fenhongtotal") as? BigDecimal,
+                fenhonglv = metricRow?.get("fenhonglv") as? BigDecimal
             )
         }
 
@@ -333,5 +352,8 @@ class StockChartService(
 
         /** 单次请求最多指定的关键指标数量 */
         const val MAX_METRICS = 20
+
+        /** 分红事件点额外带出的衍生指标列（指标表里按报告期末存，DERIVED_METRIC 任务回填） */
+        val DIVIDEND_METRIC_COLUMNS = listOf("fenhongtotal", "fenhonglv")
     }
 }

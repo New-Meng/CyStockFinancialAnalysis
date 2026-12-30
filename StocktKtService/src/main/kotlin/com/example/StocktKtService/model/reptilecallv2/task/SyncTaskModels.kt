@@ -25,9 +25,18 @@ import io.swagger.v3.oas.annotations.media.Schema
  *     两种模式成功后都把水位推进到 data_end_date（全量=创建当天，区间=窗口止日）；
  *   - 股票基础信息 / 申万行业是一次全市场快照（1 条明细 ALL），不接收时间参数；
  *     申万行业一条明细内部依次同步行业分类树与当前成分股。
+ *   - 衍生指标是纯本地重算：按报告期（季度末）展开明细，读本地分红/利润表/每日指标写回
+ *     stock_financial_indicator_v2 的分红字段；接收时间窗口但不推进水位（advancesCheckpoint=false）。
+ *
+ * @property needsDateRange 是否接收 startDate / endDate
+ * @property advancesCheckpoint 任务成功后是否推进 sync_checkpoint_v2 水位；衍生指标可随时全量重算，不推进
  */
 @Schema(description = "全量同步任务类型")
-enum class SyncTaskType(val label: String, val needsDateRange: Boolean = false) {
+enum class SyncTaskType(
+    val label: String,
+    val needsDateRange: Boolean = false,
+    val advancesCheckpoint: Boolean = true
+) {
 
     @Schema(description = "股票基础信息（全市场快照，一次调用）")
     STOCK_BASIC("股票基础信息"),
@@ -54,7 +63,10 @@ enum class SyncTaskType(val label: String, val needsDateRange: Boolean = false) 
     CASHFLOW_STATEMENT("现金流量表", true),
 
     @Schema(description = "申万行业（index_classify + index_member_all 固定 is_new=Y，一次全市场快照，1 条明细；分类表与成分表各自整表替换，不推进水位）")
-    INDUSTRY("申万行业");
+    INDUSTRY("申万行业"),
+
+    @Schema(description = "衍生指标（纯本地重算：按报告期从分红送股、利润表、每日指标计算 fenhongtotal 分红总额（元，税前）与 fenhonglv 分红率（%）并写回 stock_financial_indicator_v2；不调上游，不推进水位）")
+    DERIVED_METRIC("衍生指标", needsDateRange = true, advancesCheckpoint = false);
 
     companion object {
         /** 入参解析：空 / 不认识的值一律 400，并把可选值列出来，避免调用方靠猜 */
@@ -113,7 +125,7 @@ data class SyncTaskSnapshot(
     @get:Schema(description = "任务名称", example = "每日指标全量初始化")
     val taskName: String,
 
-    @get:Schema(description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY")
+    @get:Schema(description = "任务类型：STOCK_BASIC / PRICE_DAILY / FINANCIAL_INDICATOR / SHAREHOLDER_TOTAL / SHARE_OUT_BONUS / INCOME_STATEMENT / BALANCE_SHEET / CASHFLOW_STATEMENT / INDUSTRY / DERIVED_METRIC")
     val taskType: String,
 
     @get:Schema(description = "任务类型中文名", example = "每日指标")
@@ -251,7 +263,7 @@ data class SyncCheckpointSnapshot(
     @get:Schema(description = "任务类型中文名", example = "每日指标")
     val taskTypeLabel: String,
 
-    @get:Schema(description = "该类型是否支持按水位增量更新（除 STOCK_BASIC 外均为 true；股东户数/分红送股默认全量，传日期即按公告日区间增量）", example = "true")
+    @get:Schema(description = "该类型是否支持按水位增量更新（STOCK_BASIC / INDUSTRY / DERIVED_METRIC 为 false；股东户数/分红送股默认全量，传日期即按公告日区间增量）", example = "true")
     val supportsIncremental: Boolean,
 
     @get:Schema(description = "水位线语义：TRADE_DATE 交易日 / END_DATE 报告期末 / SNAPSHOT 快照基准日；无记录为 null", example = "TRADE_DATE")

@@ -83,11 +83,12 @@ class StockChartApiTest {
                 "('IT900C.SH', '2025-01-05', NULL, 2000)"
         )
 
-        // 关键指标：只写部分列（验证只返回请求的列）；第二期 netprofit_yoy 为空
+        // 关键指标：只写部分列（验证只返回请求的列）；第二期 netprofit_yoy 为空；
+        // 2024-12-31 期带上衍生列分红总额 / 分红率（验证分红事件按报告期末关联）
         jdbcTemplate.update(
-            "INSERT INTO stock_financial_indicator_v2 (ts_code, ann_date, end_date, eps, roe, netprofit_yoy, debt_to_assets, gross_margin) VALUES " +
-                "('IT900C.SH', '2025-01-05', '2024-12-31', 10.500000, 30.200000, 15.300000, 20.100000, 91.000000), " +
-                "('IT900C.SH', NULL, '2025-01-05', 1.100000, 2.200000, NULL, 3.300000, 4.400000)"
+            "INSERT INTO stock_financial_indicator_v2 (ts_code, ann_date, end_date, eps, roe, netprofit_yoy, debt_to_assets, gross_margin, fenhongtotal, fenhonglv) VALUES " +
+                "('IT900C.SH', '2025-01-05', '2024-12-31', 10.500000, 30.200000, 15.300000, 20.100000, 91.000000, 123456789.1234, 82.920000), " +
+                "('IT900C.SH', NULL, '2025-01-05', 1.100000, 2.200000, NULL, 3.300000, 4.400000, NULL, NULL)"
         )
 
         // 利润表 / 现金流量表：图表接口按 report_type='1' 关联；report_type='2' 的行用于验证不会被混入
@@ -172,6 +173,9 @@ class StockChartApiTest {
         assertEquals(1.1, dividends[0]["cashDivTax"].asDouble(), 0.0001)
         assertEquals("2025-01-02", dividends[0]["recordDate"].asText())
         assertTrue(dividends[0]["exDate"].isNull)
+        // 分红年度 2024-06-30 指标表无行 → 分红总额 / 分红率原样返回 null
+        assertTrue(dividends[0]["fenhongtotal"].isNull)
+        assertTrue(dividends[0]["fenhonglv"].isNull)
 
         assertEquals("2024-12-31", dividends[1]["endDate"].asText())
         assertEquals("2025-01-05", dividends[1]["exDate"].asText())
@@ -180,6 +184,9 @@ class StockChartApiTest {
         assertEquals(20.5, dividends[1]["cashDiv"].asDouble(), 0.0001)
         assertEquals(22.0, dividends[1]["cashDivTax"].asDouble(), 0.0001)
         assertEquals(0.0, dividends[1]["stkDiv"].asDouble(), 0.0001)
+        // 分红年度 2024-12-31 从指标表按报告期末带出衍生列（元 / %）
+        assertEquals(123456789.1234, dividends[1]["fenhongtotal"].asDouble(), 0.0001)
+        assertEquals(82.92, dividends[1]["fenhonglv"].asDouble(), 0.0001)
 
         // 股东户数：END 口径按报告期末向下取整，两条都落在 2025-01-03；annDate 为空原样返回
         val shareholders = data["shareholders"]

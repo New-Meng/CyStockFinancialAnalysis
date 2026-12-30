@@ -24,6 +24,7 @@ import com.example.StocktKtService.mybatis.mapper.reptilecallv2.task.SyncTaskMap
 import com.example.StocktKtService.service.reptilecall.DbTableProbeService
 import com.example.StocktKtService.service.reptilecallv2.BalanceSheetSyncService
 import com.example.StocktKtService.service.reptilecallv2.CashflowStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.DerivedMetricSyncService
 import com.example.StocktKtService.service.reptilecallv2.IncomeStatementSyncService
 import com.example.StocktKtService.service.reptilecallv2.IndustrySyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
@@ -101,6 +102,7 @@ class SyncTaskService(
     private val balanceSheetSyncService: BalanceSheetSyncService,
     private val cashflowStatementSyncService: CashflowStatementSyncService,
     private val industrySyncService: IndustrySyncService,
+    private val derivedMetricSyncService: DerivedMetricSyncService,
     private val dbTableProbeService: DbTableProbeService,
     private val properties: SyncTaskProperties,
     private val objectMapper: ObjectMapper,
@@ -175,10 +177,13 @@ class SyncTaskService(
             SyncTaskType.INCOME_STATEMENT,
             SyncTaskType.BALANCE_SHEET,
             SyncTaskType.CASHFLOW_STATEMENT -> buildStatementPlan(type, startRaw, endRaw)
+            // 衍生指标：按季度末报告期展开（一期一条明细），执行时纯本地重算，不调上游
+            SyncTaskType.DERIVED_METRIC -> buildDerivedMetricPlan(startRaw, endRaw)
         }
-        // 任务一律推进水位：全量跑完水位到 data_end_date（全量=创建当天）；区间更新跑完水位到窗口止日
+        // 除衍生指标外一律推进水位：全量跑完水位到 data_end_date（全量=创建当天）；区间更新跑完水位到窗口止日
         val syncMode = if (type.byAnnouncementRange() && hasRange) SYNC_MODE_RANGE else SYNC_MODE_FULL
-        return persistTask(name, type, syncMode, advanceCheckpoint = 1, plan = plan)
+        val advanceCheckpoint = if (type.advancesCheckpoint) 1 else 0
+        return persistTask(name, type, syncMode, advanceCheckpoint = advanceCheckpoint, plan = plan)
     }
 
     /**
@@ -199,7 +204,7 @@ class SyncTaskService(
         return SyncCheckpointSnapshot(
             taskType = type.name,
             taskTypeLabel = type.label,
-            supportsIncremental = type.needsDateRange,
+            supportsIncremental = type.needsDateRange && type.advancesCheckpoint,
             cursorName = row?.cursorName,
             cursorDate = row?.cursorDate?.toString(),
             lastSuccessAt = row?.lastSuccessAt?.format(TIME_FORMAT),
@@ -643,6 +648,37 @@ class SyncTaskService(
             throw BizException.badRequest(
                 "时间范围 ${start.format(COMPACT_DATE)}~${end.format(COMPACT_DATE)} 内没有季度末报告期" +
                     "（03-31 / 06-30 / 09-30 / 12-31），无法展开关键指标同步明细"
+            )
+        }
+        val details = periods.map { period ->
+            val compact = period.format(COMPACT_DATE)
+            detail(
+                bizKey = "PERIOD:$compact",
+                bizDate = period,
+                tsCode = null,
+                paramsJson = jsonOf(mapOf("period" to compact))
+            )
+        }
+        return TaskPlan(
+            dataStartDate = periods.first(),
+            dataEndDate = periods.last(),
+            paramsJson = windowParams(start, end),
+            details = details
+        )
+    }
+
+    /**
+     * 衍生指标：按季度末报告期展开（与关键指标同样的季度末切分，一期 1 条明细）。
+     * 执行时不调上游，只读本地分红送股 / 利润表 / 每日指标重算该期的 fenhongtotal、fenhonglv；
+     * 纯本地可反复重跑，不推进水位（advance_checkpoint=0）。
+     */
+    private fun buildDerivedMetricPlan(startRaw: String, endRaw: String): TaskPlan {
+        val (start, end) = resolveWindow(startRaw, endRaw)
+        val periods = quarterEndsBetween(start, end)
+        if (periods.isEmpty()) {
+            throw BizException.badRequest(
+                "时间范围 ${start.format(COMPACT_DATE)}~${end.format(COMPACT_DATE)} 内没有季度末报告期" +
+                    "（03-31 / 06-30 / 09-30 / 12-31），无法展开衍生指标同步明细"
             )
         }
         val details = periods.map { period ->
@@ -1138,6 +1174,11 @@ class SyncTaskService(
                     )
                 }
             }
+
+            // 衍生指标：纯本地按报告期重算，明细只有 {period}，不调上游
+            SyncTaskType.DERIVED_METRIC -> derivedMetricSyncService.syncDividendMetrics(
+                requiredParam(params, "period", detail)
+            )
         }
     }
 
@@ -1356,6 +1397,7 @@ class SyncTaskService(
             SyncTaskType.BALANCE_SHEET -> "BAL"
             SyncTaskType.CASHFLOW_STATEMENT -> "CSF"
             SyncTaskType.INDUSTRY -> "SWI"
+            SyncTaskType.DERIVED_METRIC -> "DRV"
         }
         repeat(TASK_NO_RETRY) {
             val ts = LocalDateTime.now().format(TASK_NO_TIME)

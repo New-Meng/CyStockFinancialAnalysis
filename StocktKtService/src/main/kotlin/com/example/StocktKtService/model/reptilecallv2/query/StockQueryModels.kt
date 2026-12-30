@@ -256,7 +256,13 @@ data class StockDividendPoint(
     val cashDiv: java.math.BigDecimal? = null,
 
     @get:Schema(description = "每股分红（税前，元）", example = "26.53")
-    val cashDivTax: java.math.BigDecimal? = null
+    val cashDivTax: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "现金分红总额（元，税前：每股派现×股权登记日前最近交易日总股本）；指标表未回填本报告期衍生指标时为 null", example = "1959000000")
+    val fenhongtotal: java.math.BigDecimal? = null,
+
+    @get:Schema(description = "分红率（%）：现金分红总额/同期归母净利润×100；指标表未回填本报告期衍生指标时为 null", example = "82.92")
+    val fenhonglv: java.math.BigDecimal? = null
 )
 
 /** 历史股东户数点（stock_shareholder_total_v2，按报告期末筛选区间） */

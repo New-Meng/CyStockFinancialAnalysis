@@ -22,6 +22,7 @@ export const SYNC_TASK_TYPE_META: Record<SyncTaskType, { label: string; color: s
   BALANCE_SHEET: { label: '资产负债表', color: 'lime' },
   CASHFLOW_STATEMENT: { label: '现金流量表', color: 'volcano' },
   INDUSTRY: { label: '申万行业', color: 'green' },
+  DERIVED_METRIC: { label: '衍生指标', color: 'orange' },
 }
 
 export const SYNC_TASK_STATUS_OPTIONS = (Object.keys(SYNC_TASK_STATUS_META) as SyncTaskStatus[]).map(
@@ -39,6 +40,7 @@ export const SYNC_TASK_DATE_RANGE_TYPES: SyncTaskType[] = [
   'INCOME_STATEMENT',
   'BALANCE_SHEET',
   'CASHFLOW_STATEMENT',
+  'DERIVED_METRIC',
 ]
 
 /** 可选时间窗口的任务类型（弹窗里用开关控制是否展示日期选择）：不传日期 = 按股票逐只全量，传日期 = 按公告日逐日区间更新 */
@@ -71,4 +73,6 @@ export const SYNC_TASK_DATE_RANGE_HINT: Partial<Record<SyncTaskType, string>> = 
     '按公告日逐日展开更新（每天一条全市场调用）；成功后水位记为窗口止日，下次自动回填。',
   SHARE_OUT_BONUS:
     '按公告日逐日展开更新（每天两条：ann_date 与 imp_ann_date 双通道）；成功后水位记为窗口止日，下次自动回填。',
+  DERIVED_METRIC:
+    '纯本地重算，不调上游：按季度末报告期展开，从本地分红送股、利润表与每日指标重算分红总额（元，税前）与分红率（%）；可反复重跑，不推进水位。',
 }

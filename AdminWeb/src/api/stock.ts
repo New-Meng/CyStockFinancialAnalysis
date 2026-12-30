@@ -153,6 +153,10 @@ export interface StockDividendPoint {
   cashDiv?: number | null
   /** 每股分红（税前，元） */
   cashDivTax?: number | null
+  /** 现金分红总额（元，税前：每股派现×股权登记日前最近交易日总股本）；指标表未回填时为 null */
+  fenhongtotal?: number | null
+  /** 分红率（%）：现金分红总额/同期归母净利润×100；指标表未回填时为 null */
+  fenhonglv?: number | null
 }
 
 /** 历史股东户数点（stock_shareholder_total_v2） */

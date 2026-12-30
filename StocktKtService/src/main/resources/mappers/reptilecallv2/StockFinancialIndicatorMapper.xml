@@ -393,4 +393,65 @@
         ORDER BY end_date ASC
     </select>
 
+    <!-- 某一报告期的指标行数：衍生指标任务判断该期有没有数据（0 行记 EMPTY） -->
+    <select id="countByEndDate" resultType="java.lang.Long">
+        SELECT COUNT(*) FROM stock_financial_indicator_v2 WHERE end_date = #{endDate,jdbcType=DATE}
+    </select>
+
+    <!--
+      按报告期重算分红衍生指标（DERIVED_METRIC 任务，纯本地数据，不调上游）。
+
+      口径：
+      1. 分红只用 stock_share_out_bonus_v2 的 div_proc='实施'（同一 (ts_code,end_date) 至多一条）；
+         cash_div_tax（税前每股派现，元）× 股权登记日前最近交易日总股本（total_share，万股）× 10000 = 元。
+         总股本必须取 record_date 当日或之前最近交易日：送转股在除权日股本已扩大，用 ex_date 当天会高估。
+      2. 分红率 = fenhongtotal / 同期利润表（report_type='1' 合并报表）n_income_attr_p × 100。
+      3. 没有实施分红 / 纯送转（cash_div_tax 为 NULL 或 ≤0）/ 缺股本 → fenhongtotal 记 NULL；
+         归母净利润 NULL 或 ≤0 → fenhonglv 记 NULL（分红总额仍保留）。
+      4. UPDATE 覆盖该期全部行：匹配不到分红行的股票会被显式置回 NULL，所以可反复重跑、口径变更后也能整期刷新。
+    -->
+    <update id="recalculateDividendByEndDate">
+        UPDATE stock_financial_indicator_v2 i
+        LEFT JOIN (
+            SELECT b.ts_code,
+                   ROUND(b.cash_div_tax * p.total_share * 10000, 4) AS fenhongtotal
+            FROM stock_share_out_bonus_v2 b
+            JOIN stock_price_daily_v2 p
+              ON p.ts_code = b.ts_code
+             AND p.trade_date = (
+                 SELECT MAX(p2.trade_date)
+                 FROM stock_price_daily_v2 p2
+                 WHERE p2.ts_code = b.ts_code
+                   AND p2.trade_date &lt;= COALESCE(b.record_date, DATE_SUB(b.ex_date, INTERVAL 1 DAY))
+             )
+            WHERE b.end_date = #{endDate,jdbcType=DATE}
+              AND b.div_proc = '实施'
+              AND b.cash_div_tax IS NOT NULL
+              AND b.cash_div_tax &gt; 0
+              AND p.total_share IS NOT NULL
+              AND p.total_share &gt; 0
+        ) d ON d.ts_code = i.ts_code
+        LEFT JOIN stock_income_statement_v2 s
+          ON s.ts_code = i.ts_code
+         AND s.end_date = i.end_date
+         AND s.report_type = '1'
+        SET i.fenhongtotal = d.fenhongtotal,
+            i.fenhonglv = CASE
+                WHEN d.fenhongtotal IS NOT NULL
+                     AND s.n_income_attr_p IS NOT NULL
+                     AND s.n_income_attr_p &gt; 0
+                    THEN ROUND(d.fenhongtotal / s.n_income_attr_p * 100, 6)
+                ELSE NULL
+            END
+        WHERE i.end_date = #{endDate,jdbcType=DATE}
+    </update>
+
+    <!-- 该报告期实际写入分红总额的行数（衍生指标任务 saved 口径） -->
+    <select id="countDividendByEndDate" resultType="java.lang.Long">
+        SELECT COUNT(*)
+        FROM stock_financial_indicator_v2
+        WHERE end_date = #{endDate,jdbcType=DATE}
+          AND fenhongtotal IS NOT NULL
+    </select>
+
 </mapper>

@@ -7,6 +7,7 @@ import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskSnapshot
 import com.example.StocktKtService.model.reptilecallv2.task.SyncTaskStatus
 import com.example.StocktKtService.service.reptilecallv2.BalanceSheetSyncService
 import com.example.StocktKtService.service.reptilecallv2.CashflowStatementSyncService
+import com.example.StocktKtService.service.reptilecallv2.DerivedMetricSyncService
 import com.example.StocktKtService.service.reptilecallv2.IncomeStatementSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareOutBonusSyncService
 import com.example.StocktKtService.service.reptilecallv2.ShareholderTotalSyncService
@@ -101,6 +102,9 @@ class SyncTaskApiTest {
 
     @MockBean
     lateinit var cashflowStatementSyncService: CashflowStatementSyncService
+
+    @MockBean
+    lateinit var derivedMetricSyncService: DerivedMetricSyncService
 
     private var savedCheckpoints: List<Map<String, Any?>> = emptyList()
 
@@ -1027,6 +1031,83 @@ class SyncTaskApiTest {
         } finally {
             releaseFirst.countDown()
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // 衍生指标：按报告期展开、纯本地执行、不推进水位
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `衍生指标任务按季度末报告期展开且不推进水位`() {
+        // 20250101~20251231 → 2025 四个季度末各一条明细
+        val resp = create("IT-衍生指标", "DERIVED_METRIC", "20250101", "20251231")
+        assertEquals(200, resp["code"].asInt())
+        val data = resp["data"]
+        val taskNo = data["taskNo"].asText()
+        val taskId = data["id"].asLong()
+        assertEquals("DERIVED_METRIC", data["taskType"].asText())
+        assertEquals("衍生指标", data["taskTypeLabel"].asText())
+        assertEquals("FULL", data["syncMode"].asText())
+        assertEquals(4, data["detailCount"].asInt())
+        assertEquals("2025-03-31", data["dataStartDate"].asText())
+        assertEquals("2025-12-31", data["dataEndDate"].asText())
+        assertTrue(taskNo.startsWith("DRV"), "taskNo 前缀应为 DRV：$taskNo")
+        assertEquals(
+            0,
+            jdbcTemplate.queryForObject(
+                "SELECT advance_checkpoint FROM sync_task_v2 WHERE id = ?", Int::class.java, taskId
+            )
+        )
+        val keys = jdbcTemplate.queryForList(
+            "SELECT biz_key FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id", String::class.java, taskId
+        )
+        assertEquals(
+            listOf("PERIOD:20250331", "PERIOD:20250630", "PERIOD:20250930", "PERIOD:20251231"),
+            keys
+        )
+        val firstParams = objectMapper.readTree(
+            jdbcTemplate.queryForObject(
+                "SELECT params_json FROM sync_task_detail_v2 WHERE task_id = ? ORDER BY id LIMIT 1",
+                String::class.java, taskId
+            )
+        )
+        assertEquals("20250331", firstParams["period"].asText())
+
+        // 时间窗口内没有季末 → 400；查水位：支持查询但 supportsIncremental=false（不推进水位）
+        val noQuarter = create("IT-衍生死窗口", "DERIVED_METRIC", "20250101", "20250115")
+        assertEquals(400, noQuarter["code"].asInt())
+        assertTrue(noQuarter["message"].asText().contains("季度末"))
+        val cp = performJson(get("/api/v2/reptile/sync-task/checkpoint").param("taskType", "DERIVED_METRIC"))
+        assertEquals(200, cp["code"].asInt())
+        assertEquals("衍生指标", cp["data"]["taskTypeLabel"].asText())
+        assertTrue(!cp["data"]["supportsIncremental"].asBoolean())
+        assertNull(cp["data"]["cursorDate"]?.textValue())
+
+        // 纯本地计算：mock 服务按 period 返回，四期依次成功，行数汇总正确
+        val executedPeriods = mutableListOf<String>()
+        Mockito.`when`(derivedMetricSyncService.syncDividendMetrics(Mockito.any())).thenAnswer { invocation ->
+            executedPeriods += invocation.arguments[0] as String
+            SyncResult(total = 100, saved = 60, skipped = 40, batches = 1, costMs = 1)
+        }
+        val startBody = performJson(post("/api/v2/reptile/sync-task/start").param("taskNo", taskNo))
+        assertEquals(200, startBody["code"].asInt())
+        val done = awaitStatus(taskNo, SyncTaskStatus.SUCCESS)
+        assertEquals(4, done.successCount)
+        assertEquals(0, done.failedCount)
+        assertEquals(400L, done.totalRows)
+        assertEquals(240L, done.savedRows)
+        assertEquals(160L, done.skippedRows)
+        assertEquals(
+            listOf("20250331", "20250630", "20250930", "20251231"),
+            executedPeriods.sorted()
+        )
+        // 衍生指标任务不推进水位线
+        assertEquals(
+            0,
+            jdbcTemplate.queryForObject(
+                "SELECT COUNT(*) FROM sync_checkpoint_v2 WHERE data_type = 'DERIVED_METRIC'", Int::class.java
+            )
+        )
     }
 
     // -------------------------------------------------------------------------

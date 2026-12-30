@@ -1,7 +1,8 @@
 package com.example.StocktKtService.model.reptilecallv2.query
 
 /**
- * 财务关键指标 v2 可查询字段白名单（对应表 stock_financial_indicator_v2 的 163 个指标列）。
+ * 财务关键指标 v2 可查询字段白名单（对应表 stock_financial_indicator_v2 的 163 个上游指标列
+ * + 2 个本地衍生指标列 fenhongtotal / fenhonglv）。
  *
  * 为什么必须有白名单：图表接口允许调用方用 metrics 指定要哪些指标，
  * SQL 是动态拼列名（`${col}`），不接受未登记的列名 —— 这既是防注入，也是防「传个不存在的字段就 500」。
@@ -178,6 +179,9 @@ object StockIndicatorFields {
         "q_profit_qoq",
         "q_netprofit_yoy",
         "q_netprofit_qoq",
+        // 本地衍生指标（衍生指标同步任务写入，非 tushare 字段）
+        "fenhongtotal",
+        "fenhonglv",
     )
 
     /** 图表接口不传 metrics 时的默认指标：每股收益、净资产收益率、归母净利润同比、资产负债率 */

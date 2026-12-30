@@ -543,6 +543,39 @@ export const STOCK_CHART_METRICS: StockChartMetricConfig[] = [
     sparse: true,
     description: '分红送股表：每股分红（税前，元），按除权除息日落位',
   },
+  {
+    key: 'fenhonglv',
+    label: '分红率',
+    fullName: '现金分红总额/归母净利润',
+    group: 'dividend',
+    source: 'dividend',
+    field: 'fenhonglv',
+    tableLabel: '分红送股',
+    // 百分比量级，单独用比例轴，避免与每股指标混轴
+    axis: 'ratio',
+    chartType: 'line',
+    unit: '%',
+    color: '#10B981',
+    sparse: true,
+    description: '分红送股表：分红率（%）= 现金分红总额 / 同期归母净利润 × 100，按除权除息日落位；需先跑衍生指标任务回填',
+  },
+  {
+    key: 'fenhongtotal',
+    label: '分红金额',
+    fullName: '现金分红总额（税前）',
+    group: 'dividend',
+    source: 'dividend',
+    field: 'fenhongtotal',
+    tableLabel: '分红送股',
+    // 金额量级换算成亿元，与季度指标金额共用「亿元」轴口径
+    axis: 'profit',
+    chartType: 'bar',
+    unit: '亿元',
+    scale: YUAN_TO_YI,
+    color: '#F59E0B',
+    sparse: true,
+    description: '分红送股表：现金分红总额（元转亿元，税前：每股派现 × 股权登记日前最近交易日总股本），按除权除息日落位；需先跑衍生指标任务回填',
+  },
 
   // ===== 季度级别：财务指标（stock_financial_indicator_v2 + 报表关联字段）=====
   // 具体指标由本文件 QUARTERLY_INDICATOR_SEEDS 生成（成长 / 每股 / 盈利能力 / 营运能力 / 偿债能力 五组）
@@ -553,14 +586,12 @@ export const STOCK_CHART_METRICS: StockChartMetricConfig[] = [
  * 默认展示的指标：
  * - 日线：收盘价 + 换手率（自由流通）+ 量比
  * - 季度：ROE（roe_dt）+ 销售毛利率 + 扣非净利润 + 归母净利润
- * - 分红送股：全部勾选
+ * - 分红送股：每股送转 + 每股分红(税前) + 分红率（分红金额默认不勾选，需要时手动点选）
  */
 export const DEFAULT_STOCK_CHART_METRICS: Record<StockChartGroupKey, string[]> = {
   daily: ['close', 'turnoverRateF', 'volumeRatio'],
   quarterly: ['roe_dt', 'grossprofit_margin', 'profit_dedt', 'n_income_attr_p'],
-  dividend: STOCK_CHART_METRICS.filter((metric) => metric.group === 'dividend').map(
-    (metric) => metric.key,
-  ),
+  dividend: ['stkDiv', 'cashDivTax', 'fenhonglv'],
 }
 
 /** 按分组取可选的指标列表；传入 scope 时过滤掉不适用于该行业口径的指标 */

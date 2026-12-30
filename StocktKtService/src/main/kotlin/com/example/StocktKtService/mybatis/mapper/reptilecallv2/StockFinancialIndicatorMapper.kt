@@ -57,4 +57,19 @@ interface StockFinancialIndicatorMapper {
         @Param("endDate") endDate: LocalDate,
         @Param("columns") columns: List<String>
     ): List<Map<String, Any?>>
+
+    /** 某一报告期的关键指标行数（衍生指标任务的 total 口径；无行则该期记 EMPTY） */
+    fun countByEndDate(@Param("endDate") endDate: LocalDate): Long
+
+    /**
+     * 重算某一报告期的分红衍生指标（纯本地 SQL，不调上游）：
+     *  - fenhongtotal（元）= 税前每股派现 cash_div_tax × 股权登记日前最近交易日总股本 total_share(万股) × 10000；
+     *  - fenhonglv（%）= fenhongtotal / 同期利润表（report_type=1）归母净利润 n_income_attr_p × 100。
+     * 只取 stock_share_out_bonus_v2 中 div_proc='实施' 的最终方案；无实施分红、纯送转、缺股本，
+     * 或归母净利润 ≤ 0 时对应列置 NULL。整期所有行都会被重写（含置回 NULL），可反复重跑幂等。
+     */
+    fun recalculateDividendByEndDate(@Param("endDate") endDate: LocalDate): Int
+
+    /** 某一报告期中分红总额非空的行数（= 衍生指标任务实际写入行数） */
+    fun countDividendByEndDate(@Param("endDate") endDate: LocalDate): Long
 }
